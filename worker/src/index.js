@@ -216,15 +216,31 @@ async function pmPrices(conds) {
   return ok ? out : null;
 }
 
+// How often to ask the app. Its free hosting allows about four hours of processor time a month, and four calls every
+// minute used roughly thirteen, which got the whole app paused in November 2026. So: the whale scan runs every 5
+// minutes; tennis and games are asked every minute only while something is in play or about to start, otherwise
+// every 10. EVERY=1 asks for everything each minute (used by the checks, and available if the hosting plan changes).
+export function plan(now, busy, env) {
+  const all = !!env && env.EVERY === '1'; const min = Math.floor(now / 60); const due = (n) => all || min % n === 0;
+  const hot = (k) => Number((busy || {})[k] || 0) > now;
+  return { tennis: due(10) || hot('tennis'), games: due(10) || hot('games'), whales: due(5), feed: all || hot('tennis') };
+}
+
 async function tick(env) {
   await ensure(env);
   const now = Math.floor(Date.now() / 1000); const note = { t: now };
+  let busy = {}; try { busy = JSON.parse((await kvGet(env, 'busy')) || '{}') || {}; } catch (e) { busy = {}; }
+  const ask = plan(now, busy, env); const skip = Promise.resolve({ skipped: true }); note.asked = ask;
   const [scan, feed, al, sp] = await Promise.all([
-    getJson(env.APP_URL + '/api/scan').catch((e) => ({ error: e.message })),
-    getJson(env.APP_URL + '/api/feed').catch(() => ({ off: true })),
-    getJson(env.APP_URL + '/api/alerts').catch((e) => ({ error: e.message })),
-    getJson(env.APP_URL + '/api/sports?view=watch').catch((e) => ({ error: e.message })),
+    ask.tennis ? getJson(env.APP_URL + '/api/scan').catch((e) => ({ error: e.message })) : skip,
+    ask.tennis && ask.feed ? getJson(env.APP_URL + '/api/feed').catch(() => ({ off: true })) : Promise.resolve({ off: true }),
+    ask.whales ? getJson(env.APP_URL + '/api/alerts').catch((e) => ({ error: e.message })) : skip,
+    ask.games ? getJson(env.APP_URL + '/api/sports?view=watch').catch((e) => ({ error: e.message })) : skip,
   ]);
+  // Stay on the every-minute pace for three minutes after anything was last seen in play, or with a start inside 15 minutes.
+  const nb = { tennis: scan && scan.matches ? (scan.matches.some((m) => m.state !== 'upcoming') ? now + 180 : 0) : Number(busy.tennis || 0),
+    games: sp && sp.games ? (sp.games.some((g) => g.state === 'live' || (g.state === 'upcoming' && g.start && g.start - now < 900 && g.start - now > -1800)) ? now + 180 : 0) : Number(busy.games || 0) };
+  if (nb.tennis !== Number(busy.tennis || 0) || nb.games !== Number(busy.games || 0)) await kvSet(env, 'busy', JSON.stringify(nb));
   const notes = []; // what the phone should be told this minute
   // 1) one row per match in play
   const stmts = [];

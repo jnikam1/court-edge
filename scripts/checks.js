@@ -254,7 +254,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     let sqlite; try { sqlite = require('node:sqlite'); } catch (e) { console.log('      (skipped: this Node has no built-in SQLite)'); return; }
     const db = new sqlite.DatabaseSync(':memory:');
     const st = (sql, args) => ({ bind: (...a) => st(sql, a), first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
-    const env = { APP_URL: 'https://app.test', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
+    const env = { APP_URL: 'https://app.test', EVERY: '1', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
     const mod = await import(path.join(root, 'worker/src/index.js') + '?engine'); const worker = mod.default;
     let feed = {}; const realFetch = global.fetch; const realNow = Date.now; let clock = 1794700000000;
     global.fetch = async (u) => { const k = Object.keys(feed).find((x) => String(u).indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? feed[k] : {}) }; };
@@ -283,7 +283,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     let sqlite; try { sqlite = require('node:sqlite'); } catch (e) { return; }
     const db = new sqlite.DatabaseSync(':memory:');
     const st = (sql, args) => ({ bind: (...a) => st(sql, a), first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
-    const env = { APP_URL: 'https://app.test', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
+    const env = { APP_URL: 'https://app.test', EVERY: '1', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
     const worker = (await import(path.join(root, 'worker/src/index.js') + '?ufc')).default;
     let feed = {}; let result = null; const realFetch = global.fetch; const realNow = Date.now; let clock = 1794700000000;
     global.fetch = async (u) => { if (String(u).indexOf('kalshi.com') >= 0) return { ok: true, status: 200, json: async () => ({ market: { result } }) }; const k = Object.keys(feed).find((x) => String(u).indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? feed[k] : {}) }; };
@@ -307,7 +307,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     let sqlite; try { sqlite = require('node:sqlite'); } catch (e) { return; }
     const db = new sqlite.DatabaseSync(':memory:');
     const st = (sql, args) => ({ bind: (...a) => st(sql, a), first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
-    const env = { APP_URL: 'https://app.test', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
+    const env = { APP_URL: 'https://app.test', EVERY: '1', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
     const worker = (await import(path.join(root, 'worker/src/index.js') + '?pins')).default;
     let feed = {}; let prices = ['0.60', '0.40']; const realFetch = global.fetch; const realNow = Date.now; let clock = 1794800000000;
     global.fetch = async (u) => { u = String(u);
@@ -333,11 +333,36 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     } finally { global.fetch = realFetch; Date.now = realNow; }
   });
 
+  await check('logger: asks the app every minute only while something is in play, so the free hosting allowance lasts the month', async () => {
+    let sqlite; try { sqlite = require('node:sqlite'); } catch (e) { return; }
+    const mod = await import(path.join(root, 'worker/src/index.js') + '?pace'); const { plan } = mod; const worker = mod.default;
+    assert.deepStrictEqual(plan(600, {}, {}), { tennis: true, games: true, whales: true, feed: false }, 'on the ten-minute mark everything is asked');
+    assert.deepStrictEqual(plan(660, {}, {}), { tennis: false, games: false, whales: false, feed: false }, 'a quiet minute asks nothing');
+    assert.deepStrictEqual(plan(900, {}, {}), { tennis: false, games: false, whales: true, feed: false }, 'whales every five minutes');
+    assert.deepStrictEqual(plan(660, { games: 700, tennis: 100 }, {}), { tennis: false, games: true, whales: false, feed: false }, 'a game in play keeps games on the minute, and an old tennis flag has lapsed');
+    assert.deepStrictEqual(plan(660, { tennis: 700 }, {}), { tennis: true, games: false, whales: false, feed: true });
+    assert.deepStrictEqual(plan(660, {}, { EVERY: '1' }), { tennis: true, games: true, whales: true, feed: true });
+    const db = new sqlite.DatabaseSync(':memory:');
+    const st = (sql, args) => ({ bind: (...a) => st(sql, a), first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
+    const env = { APP_URL: 'https://app.test', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
+    const realFetch = global.fetch; const realNow = Date.now; let clock = 1794900000000; let games = []; let hits = {};
+    global.fetch = async (u) => { u = String(u); if (u.indexOf('app.test') < 0) return { ok: true, status: 200, json: async () => [] }; const k = ['/api/scan', '/api/feed', '/api/alerts', '/api/sports'].find((x) => u.indexOf(x) >= 0); hits[k] = (hits[k] || 0) + 1; return { ok: true, status: 200, json: async () => (k === '/api/sports' ? { games, inj: [], teams: [], feeds: {} } : k === '/api/alerts' ? { alerts: [] } : { matches: [] }) }; };
+    Date.now = () => clock;
+    const run = async (n) => { for (let i = 0; i < n; i++) { let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += 60000; } };
+    try {
+      await run(60); assert.deepStrictEqual(hits, { '/api/scan': 6, '/api/alerts': 12, '/api/sports': 6 }, 'a quiet hour: 24 calls, where it used to be 240');
+      hits = {}; games = [{ lg: 'nba', event: 'KXNBAGAME-26NOV14LALPHX', start: 1794890000, state: 'live', a: 'LAL', b: 'PHX', a_bid: 0.5, a_ask: 0.51, b_bid: 0.49, b_ask: 0.5 }];
+      await run(60); assert.ok(hits['/api/sports'] >= 51, 'with a game in play, games are asked nearly every minute (' + hits['/api/sports'] + ')'); assert.strictEqual(hits['/api/alerts'], 12); assert.strictEqual(hits['/api/scan'], 6);
+      hits = {}; games = [{ lg: 'nba', event: 'KXNBAGAME-26NOV14LALPHX', start: 1794890000, state: 'closing', a: 'LAL', b: 'PHX', a_bid: 0.99, a_ask: 1, b_bid: 0, b_ask: 0.01 }];
+      await run(60); assert.ok(hits['/api/sports'] <= 10, 'and it drops back once the game is over (' + hits['/api/sports'] + ')');
+    } finally { global.fetch = realFetch; Date.now = realNow; }
+  });
+
   await check('logger: a whale topping up the same position is announced once, then again only when it has grown a lot', async () => {
     let sqlite; try { sqlite = require('node:sqlite'); } catch (e) { return; }
     const db = new sqlite.DatabaseSync(':memory:');
     const st = (sql, args) => ({ bind: (...a) => st(sql, a), first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
-    const env = { APP_URL: 'https://app.test', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
+    const env = { APP_URL: 'https://app.test', EVERY: '1', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
     const worker = (await import(path.join(root, 'worker/src/index.js') + '?repeat')).default;
     let feed = {}; const realFetch = global.fetch; const realNow = Date.now; let clock = 1794900000000;
     global.fetch = async (u) => { u = String(u); if (u.indexOf('gamma-api') >= 0) return { ok: true, status: 200, json: async () => [] }; const k = Object.keys(feed).find((x) => u.indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? feed[k] : {}) }; };
@@ -387,7 +412,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
       },
       all: async () => ({ results: /SELECT endpoint FROM subs/.test(sql) ? [...subs.keys()].map((endpoint) => ({ endpoint })) : /FROM rules WHERE fired IS NULL/.test(sql) ? [...rules.values()].filter((r) => r.fired === null) : /FROM rules WHERE endpoint/.test(sql) ? [...rules.values()].filter((r) => r.endpoint === args[0]) : [] }),
     });
-    const env = { APP_URL: 'https://app.example', DB: { prepare: (sql) => stmt(sql, []), batch: async () => [] } };
+    const env = { APP_URL: 'https://app.example', EVERY: '1', DB: { prepare: (sql) => stmt(sql, []), batch: async () => [] } };
     const realFetch = global.fetch; global.fetch = async (url) => {
       const u = String(url);
       if (u.includes('kalshi.com')) return { status: 200, ok: true, json: async () => ({ markets: [{ ticker: 'KXNBAGAME-26NOV13NYKIND-NYK', yes_bid_dollars: quote.bid, yes_ask_dollars: quote.ask, status: quote.status }] }) };
