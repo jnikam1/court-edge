@@ -336,11 +336,13 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
   await check('logger: asks the app every minute only while something is in play, so the free hosting allowance lasts the month', async () => {
     let sqlite; try { sqlite = require('node:sqlite'); } catch (e) { return; }
     const mod = await import(path.join(root, 'worker/src/index.js') + '?pace'); const { plan } = mod; const worker = mod.default;
-    assert.deepStrictEqual(plan(600, {}, {}), { tennis: true, games: true, whales: true, feed: false }, 'on the ten-minute mark everything is asked');
+    assert.deepStrictEqual(plan(600, {}, {}), { tennis: false, games: true, whales: true, feed: false }, 'on the ten-minute mark games and whales are asked, tennis is off');
+    assert.deepStrictEqual(plan(600, {}, { TENNIS: '1' }), { tennis: true, games: true, whales: true, feed: false }, 'tennis can be turned back on');
     assert.deepStrictEqual(plan(660, {}, {}), { tennis: false, games: false, whales: false, feed: false }, 'a quiet minute asks nothing');
     assert.deepStrictEqual(plan(900, {}, {}), { tennis: false, games: false, whales: true, feed: false }, 'whales every five minutes');
     assert.deepStrictEqual(plan(660, { games: 700, tennis: 100 }, {}), { tennis: false, games: true, whales: false, feed: false }, 'a game in play keeps games on the minute, and an old tennis flag has lapsed');
-    assert.deepStrictEqual(plan(660, { tennis: 700 }, {}), { tennis: true, games: false, whales: false, feed: true });
+    assert.deepStrictEqual(plan(660, { tennis: 700 }, {}), { tennis: false, games: false, whales: false, feed: false });
+    assert.deepStrictEqual(plan(660, { tennis: 700 }, { TENNIS: '1' }), { tennis: true, games: false, whales: false, feed: true });
     assert.deepStrictEqual(plan(660, {}, { EVERY: '1' }), { tennis: true, games: true, whales: true, feed: true });
     const db = new sqlite.DatabaseSync(':memory:');
     const st = (sql, args) => ({ bind: (...a) => st(sql, a), first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
@@ -350,9 +352,9 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     Date.now = () => clock;
     const run = async (n) => { for (let i = 0; i < n; i++) { let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += 60000; } };
     try {
-      await run(60); assert.deepStrictEqual(hits, { '/api/scan': 6, '/api/alerts': 12, '/api/sports': 6 }, 'a quiet hour: 24 calls, where it used to be 240');
+      await run(60); assert.deepStrictEqual(hits, { '/api/alerts': 12, '/api/sports': 6 }, 'a quiet hour: 18 calls, where it used to be 240');
       hits = {}; games = [{ lg: 'nba', event: 'KXNBAGAME-26NOV14LALPHX', start: 1794890000, state: 'live', a: 'LAL', b: 'PHX', a_bid: 0.5, a_ask: 0.51, b_bid: 0.49, b_ask: 0.5 }];
-      await run(60); assert.ok(hits['/api/sports'] >= 51, 'with a game in play, games are asked nearly every minute (' + hits['/api/sports'] + ')'); assert.strictEqual(hits['/api/alerts'], 12); assert.strictEqual(hits['/api/scan'], 6);
+      await run(60); assert.ok(hits['/api/sports'] >= 51, 'with a game in play, games are asked nearly every minute (' + hits['/api/sports'] + ')'); assert.strictEqual(hits['/api/alerts'], 12); assert.strictEqual(hits['/api/scan'], undefined, 'tennis is never asked');
       hits = {}; games = [{ lg: 'nba', event: 'KXNBAGAME-26NOV14LALPHX', start: 1794890000, state: 'closing', a: 'LAL', b: 'PHX', a_bid: 0.99, a_ask: 1, b_bid: 0, b_ask: 0.01 }];
       await run(60); assert.ok(hits['/api/sports'] <= 10, 'and it drops back once the game is over (' + hits['/api/sports'] + ')');
     } finally { global.fetch = realFetch; Date.now = realNow; }

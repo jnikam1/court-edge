@@ -11,6 +11,8 @@ crons = ["* * * * *"]
 
 [vars]
 APP_URL = "https://court-edge-eight.vercel.app"
+# TENNIS = "1"  # background tennis history and the tennis paper test. Off: the logger is for games and whales.
+# EVERY = "1"   # ask the app for everything every minute. Needs a hosting plan with room for it.
 
 [[d1_databases]]
 binding = "DB"

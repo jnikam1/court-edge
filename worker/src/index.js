@@ -220,10 +220,12 @@ async function pmPrices(conds) {
 // minute used roughly thirteen, which got the whole app paused in November 2026. So: the whale scan runs every 5
 // minutes; tennis and games are asked every minute only while something is in play or about to start, otherwise
 // every 10. EVERY=1 asks for everything each minute (used by the checks, and available if the hosting plan changes).
+// Tennis is off: the logger is for games and whales. The app still shows tennis live when it is open; what stops is the
+// background tennis history and the tennis paper test. TENNIS=1 turns it back on.
 export function plan(now, busy, env) {
   const all = !!env && env.EVERY === '1'; const min = Math.floor(now / 60); const due = (n) => all || min % n === 0;
-  const hot = (k) => Number((busy || {})[k] || 0) > now;
-  return { tennis: due(10) || hot('tennis'), games: due(10) || hot('games'), whales: due(5), feed: all || hot('tennis') };
+  const hot = (k) => Number((busy || {})[k] || 0) > now; const tennis = all || (!!env && env.TENNIS === '1');
+  return { tennis: tennis && (due(10) || hot('tennis')), games: due(10) || hot('games'), whales: due(5), feed: tennis && (all || hot('tennis')) };
 }
 
 async function tick(env) {
