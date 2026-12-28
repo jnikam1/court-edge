@@ -90,6 +90,9 @@
     if (!q) return { ok: false, why: 'missing' };
     var bid = num(q.bid); var ask = num(q.ask);
     if (ask === null || ask <= 0 || ask >= 1) return { ok: false, why: 'no_ask' };
+    // askSize: how many contracts are offered at the ask, when the feed says. Known and zero is an empty offer, not a
+    // price. Not known (null or absent) is left as it was: most feeds do not say.
+    var offered = num(q.askSize); if (offered !== null && offered <= 0) return { ok: false, why: 'empty' };
     if (bid !== null && bid > ask + 1e-9) return { ok: false, why: 'crossed' };
     if (num(maxAge) !== null && num(now) !== null) { if (num(q.at) === null || now - q.at > maxAge) return { ok: false, why: 'stale' }; }
     return { ok: true, ask: ask, why: null };
@@ -118,5 +121,6 @@
   }
 
   return { MODEL_VERSION: MODEL_VERSION, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
-    sideOf: sideOf, sellable: sellable, buyable: buyable, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor, sellNow: sellNow };
+    sideOf: sideOf, sellable: sellable, buyable: buyable, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor, sellNow: sellNow,
+    QUOTE_MAX_MS: 90000 }; // how old a quote may be and still be acted on, in the page and everywhere else
 });

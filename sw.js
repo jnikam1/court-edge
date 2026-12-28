@@ -16,6 +16,15 @@ function pick(all) {
 // it is acknowledged again and not shown again.
 const state = {}; const order = [];
 const claim = (id) => { if (state[id]) return false; state[id] = 1; order.push(id); if (order.length > 200) delete state[order.shift()]; return true; };
+// The same record kept where it survives this worker being stopped and started again (the browser does that freely
+// between pushes): the ids shown in the last day, 100 at most. Without it a lost acknowledgement plus a restart showed
+// the same alert twice. Where the browser offers no such storage, the logger's own "again" mark is what is left.
+const KEEP = 'ce-shown-v1'; const DAY = 86400000;
+const recall = async () => { try { if (typeof caches === 'undefined') return; const c = await caches.open(KEEP); const r = await c.match('/shown'); if (!r) return; for (const x of await r.json()) if (x && x[0] && Date.now() - x[1] < DAY && !state[x[0]]) { state[x[0]] = 2; order.push(x[0]); } } catch (err) { /* nothing remembered */ } };
+const remember = async (ids) => { try { if (typeof caches === 'undefined' || !ids.length) return; const c = await caches.open(KEEP); const r = await c.match('/shown'); let list = []; try { list = r ? await r.json() : []; } catch (err) { list = []; }
+  const now = Date.now(); list = ids.map((id) => [id, now]).concat(list.filter((x) => x && ids.indexOf(x[0]) < 0 && now - x[1] < DAY)).slice(0, 100); await c.put('/shown', new Response(JSON.stringify(list), { headers: { 'Content-Type': 'application/json' } })); } catch (err) { /* best effort */ } };
+// How long ago an alert was reached, in words, for one shown late.
+const late = (t) => { const s = Math.floor(Date.now() / 1000) - t; return !(t > 0) || s < 150 ? '' : s < 3600 ? Math.round(s / 60) + ' minutes ago: ' : 'Over an hour ago: '; };
 self.addEventListener('install', () => self.skipWaiting());
 self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
 self.addEventListener('push', (e) => {
@@ -27,7 +36,10 @@ self.addEventListener('push', (e) => {
       // v 2: this worker says afterwards what it showed. The fetch is tried up to three times: a phone woken as it
       // regains a connection often fails the first request, and a wake-up that shows nothing is an alert lost.
       let d = null; let err0 = null;
-      for (let k = 0; k < 3 && !d; k++) { try { if (k && typeof setTimeout === 'function') await new Promise((r) => setTimeout(r, 1500 * k)); d = await (await post('/latest', { endpoint, v: 2 })).json(); } catch (err) { err0 = err; } }
+      await recall();
+      for (let k = 0; k < 3 && !d; k++) { try { if (k && typeof setTimeout === 'function') await new Promise((r) => setTimeout(r, 1500 * k));
+        const res = await post('/latest', { endpoint, v: 2 }); if (res.ok === false || (res.status && res.status >= 400)) throw new Error('HTTP ' + res.status); // an error page can be perfectly good JSON: it is still not a list of alerts
+        const body = await res.json(); if (!body || !Array.isArray(body.notes)) throw new Error('not a list'); d = body; } catch (err) { err0 = err; } }
       if (!d) throw err0 || new Error('no answer');
       // Claimed before anything else is awaited, so a second wake-up running alongside cannot take the same alert.
       for (const n of pick((d && d.notes) || [])) { if (claim(n.id)) notes.push(n); else if (state[n.id] === 2) again.push(n.id); }
@@ -38,8 +50,9 @@ self.addEventListener('push', (e) => {
       return;
     }
     const shown = [];
-    for (const n of notes) { try { await self.registration.showNotification(n.title, { body: n.body, tag: n.id, renotify: true, icon: '/icon-180.png', data: { url: n.url || '/#alerts' } }); state[n.id] = 2; shown.push(n.id); } catch (err) { delete state[n.id]; /* not shown, so not acknowledged */ } }
+    for (const n of notes) { try { await self.registration.showNotification(n.title, { body: (n.mine ? late(n.t) : '') + n.body, tag: n.id, renotify: !n.again, icon: '/icon-180.png', data: { url: n.url || '/#alerts' } }); state[n.id] = 2; shown.push(n.id); } catch (err) { delete state[n.id]; /* not shown, so not acknowledged */ } }
     // Only now, with them on the screen, is the logger told. If this fails they are offered again, which is the safe way round.
+    await remember(shown);
     if (endpoint && shown.length) { try { await post('/ack', { endpoint, ids: shown }); } catch (err) { /* offered again next time */ } }
   })());
 });

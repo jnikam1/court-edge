@@ -44,7 +44,7 @@ export function entryCheck(f, now) {
   if (S.life) { if (num(f.deadline) === null || f.deadline <= now || f.deadline > now + S.life + 60) return 'timed setup without its deadline'; }
   else if (f.deadline !== null && f.deadline !== undefined) return 'held setup with a deadline';
   if (S.mark) return null;
-  const q = core.buyable(f.quote || null); if (!q.ok) return q.why === 'crossed' ? 'crossed quote' : 'no ask';
+  const q = core.buyable(f.quote || null); if (!q.ok) return q.why === 'crossed' ? 'crossed quote' : q.why === 'empty' ? 'nothing offered at the ask' : 'no ask';
   if (Math.abs(q.ask - f.entry) > 1e-9) return 'entry is not the ask';
   return null;
 }
@@ -52,6 +52,7 @@ export function entryCheck(f, now) {
 // A row saved under one of them, for the same market, is the same trade and must not be opened again.
 export const legacyIds = (f) => (f && f.ticker && typeof f.id === 'string' && f.id.indexOf('|' + f.ticker + '|') > 0 ? ['a', 'b'].map((k) => f.id.replace('|' + f.ticker + '|', '|' + k + '|')) : []);
 
+export const STOP_WINDOW = 300; // seconds after a plan's stop is reached in which the first real bid is its exit
 export const MODEL_VERSION = core.MODEL_VERSION;
 export const phi = core.phi; export const phiInv = core.phiInv;
 // Share of the game still to play, and the chance the away side (a) wins from here. Both live in assets/core.js, the one
@@ -64,9 +65,9 @@ export function gameSignals(g, prev, preA, now) {
   const out = []; if (!g || g.state !== 'live' || num(preA) === null || num(g.sa) === null || num(g.sb) === null) return out;
   const mA = gameModel(g.lg, preA, g.sa - g.sb, g.period, g.clock); if (mA === null) return out;
   const f = fracLeft(g.lg, g.period, g.clock);
-  const S = (k) => ({ bid: k === 'a' ? num(g.ab) : num(g.bb), ask: k === 'a' ? num(g.aa) : num(g.ba), name: (k === 'a' ? g.an : g.bn) || (k === 'a' ? g.a : g.b), ticker: k === 'a' ? g.at : g.bt, model: k === 'a' ? mA : r3(1 - mA), lead: k === 'a' ? g.sa - g.sb : g.sb - g.sa });
+  const S = (k) => ({ bid: k === 'a' ? num(g.ab) : num(g.bb), ask: k === 'a' ? num(g.aa) : num(g.ba), name: (k === 'a' ? g.an : g.bn) || (k === 'a' ? g.a : g.b), ticker: k === 'a' ? g.at : g.bt, askSize: k === 'a' ? g.aq : g.bq, model: k === 'a' ? mA : r3(1 - mA), lead: k === 'a' ? g.sa - g.sb : g.sb - g.sa });
   const P = (k) => (prev ? { bid: k === 'a' ? num(prev.a_bid) : num(prev.b_bid), ask: k === 'a' ? num(prev.a_ask) : num(prev.b_ask) } : null);
-  const base = (setup, k, extra) => Object.assign({ setup, lg: g.lg, event: g.event, side: k, name: S(k).name, ticker: S(k).ticker || null, title: (g.an || g.a) + ' v ' + (g.bn || g.b), url: '/#m=' + g.event, entry: S(k).ask, quote: { bid: S(k).bid, ask: S(k).ask }, model: S(k).model, t: now, deadline: exitBy(setup, now) }, extra);
+  const base = (setup, k, extra) => Object.assign({ setup, lg: g.lg, event: g.event, side: k, name: S(k).name, ticker: S(k).ticker || null, title: (g.an || g.a) + ' v ' + (g.bn || g.b), url: '/#m=' + g.event, entry: S(k).ask, quote: { bid: S(k).bid, ask: S(k).ask, askSize: S(k).askSize }, model: S(k).model, t: now, deadline: exitBy(setup, now) }, extra);
   const score = g.sa + '-' + g.sb + ', ' + (g.period > 4 ? 'OT' : 'Q' + g.period);
   const pfav = Math.max(preA, 1 - preA); const fav = preA >= 0.5 ? 'a' : 'b'; const dog = fav === 'a' ? 'b' : 'a';
 
@@ -115,7 +116,7 @@ export function fightSignals(g, now) {
   const k = mA >= 0.5 ? 'a' : 'b'; const ask = k === 'a' ? num(g.aa) : num(g.ba); const name = k === 'a' ? g.an : g.bn;
   if (ask === null || ask < 0.5 || ask >= 0.97) return [];
   return [{ id: 'ufc_fav|' + g.event, setup: 'ufc_fav', lg: 'ufc', event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event,
-    entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask }, model: null, target: null, deadline: exitBy('ufc_fav', now), t: now, ctx: { card: g.card || null }, why: name + ' is the favourite at ' + cents(ask) + ' as the bout before it ends. Held to the result.' }];
+    entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask, askSize: k === 'a' ? g.aq : g.bq }, model: null, target: null, deadline: exitBy('ufc_fav', now), t: now, ctx: { card: g.card || null }, why: name + ' is the favourite at ' + cents(ask) + ' as the bout before it ends. Held to the result.' }];
 }
 // UFC money test: at least $10k traded on a bout in the last 10 minutes with 70% or more of it on one fighter.
 // Opened once per fighter before the fight and once per round, two ways: sold after 15 minutes, and held to the result.
@@ -125,7 +126,7 @@ export function flowSignals(g, now) {
   const k = a >= b ? 'a' : 'b'; const share = Math.max(a, b) / tot; if (share < 0.7) return [];
   const ask = k === 'a' ? num(g.aa) : num(g.ba); if (ask === null || ask < 0.1 || ask > 0.9) return [];
   const name = k === 'a' ? g.an : g.bn; const phase = g.state === 'live' ? (nfl ? 'q' : 'r') + (g.period || 0) : 'pre';
-  const base = { lg: g.lg, event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event, entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask }, model: null, target: null, t: now, ctx: { card: g.card || null, share: r2(share), usd: Math.round(tot), phase },
+  const base = { lg: g.lg, event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event, entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask, askSize: k === 'a' ? g.aq : g.bq }, model: null, target: null, t: now, ctx: { card: g.card || null, share: r2(share), usd: Math.round(tot), phase },
     why: '$' + Math.round(Math.max(a, b) / 1000) + 'k of the $' + Math.round(tot / 1000) + 'k traded on Kalshi in the last 10 minutes was on ' + name + ' (' + Math.round(share * 100) + '%), ' + (phase === 'pre' ? 'before the start' : (nfl ? 'in quarter ' : 'in round ') + (g.period || '?')) + '. Bought at ' + cents(ask) + '.' };
   // Once per market per phase. Keyed by the market ticker, not by 'a' or 'b': when the two sides swap places the same
   // team must not be opened twice, and the other team's signal must not be mistaken for one already taken.
@@ -211,18 +212,30 @@ export function manage(sig, q, now, opt) {
     else if (now > dueT + SAMPLE_TOL) addMiss(k); // nobody looked in time: say so, do not fill it in later
   }
   const inLife = !sig.deadline || at <= sig.deadline;
+  // The plan's own way out: the score gap it named (maxBehind), or the set it was for ending (sets). That is a fact about
+  // the game, not about the order book, so it is recorded the minute it is seen (stop_t, with why in stop) whether or not
+  // anyone is bidding. From then on the target can no longer be hit. The trade leaves at the first bid with size behind
+  // it inside STOP_WINDOW, or is closed as missed. Before this, a stop reached with no bid was simply forgotten, and a
+  // later rally was booked as the target: -20.2c became +10.1c.
+  let stopT = num(sig.stop_t); let stopWhy = sig.stop || null;
+  if (stopT === null && q && inLife) {
+    const why = ctx.maxBehind && num(q.behind) !== null && q.behind >= ctx.maxBehind ? 'behind' : ctx.sets && num(q.sets) !== null && q.sets > ctx.sets ? 'set' : null;
+    if (why) { stopT = Math.min(now, at); stopWhy = why; up.stop_t = stopT; up.stop = why; } // when the score that triggered it was read
+  }
   if (sell.ok) {
     const bid = sell.bid;
     if (num(sig.last) === null || Math.abs(bid - sig.last) >= 0.01) up.last = bid;
     if (inLife) {
       if (num(sig.hi) === null || bid > sig.hi) up.hi = bid;
       if (num(sig.lo) === null || bid < sig.lo) up.lo = bid;
-      if (fill && num(sig.target) !== null && bid >= sig.target - 1e-9) return done('target', sig.target);
-      if (fill && ctx.maxBehind && num(q.behind) !== null && q.behind >= ctx.maxBehind) return done('invalid', bid);
-      if (fill && ctx.sets && num(q.sets) !== null && q.sets > ctx.sets) return done('deadline', bid);
     }
-    if (fill && sig.deadline && at >= sig.deadline && at <= sig.deadline + SAMPLE_TOL) return done('deadline', bid);
+    if (stopT !== null) { if (fill && at >= stopT && at <= stopT + STOP_WINDOW) return done(stopWhy === 'set' ? 'deadline' : 'invalid', bid); }
+    else {
+      if (inLife && fill && num(sig.target) !== null && bid >= sig.target - 1e-9) return done('target', sig.target);
+      if (fill && sig.deadline && at >= sig.deadline && at <= sig.deadline + SAMPLE_TOL) return done('deadline', bid);
+    }
   }
+  if (stopT !== null && now > stopT + STOP_WINDOW) { addMiss('stop:' + (sell.ok ? (sized ? 'late' : 'nosize') : sell.why)); return done('missed', null); }
   if (sig.deadline && now > sig.deadline + SAMPLE_TOL) { // the exit window has closed without a price that could be sold into
     addMiss('exit:' + (sell.ok ? (sized ? 'late' : 'nosize') : sell.why)); return done('missed', null);
   }
@@ -242,11 +255,12 @@ const SCORED = (r) => r.status !== 'open' && r.status !== 'void' && r.status !==
 // The scoreboard: how each setup has done on closed paper trades, with every kind of ending counted on its own.
 export function summarize(rows) {
   const blank = (k) => ({ setup: k, open: 0, n: 0, won: 0, net: 0, m15: 0, m15n: 0, m5n: 0, from: null, to: null,
-    out: { target: 0, settledWon: 0, settledLost: 0, settledOther: 0, timeoutUp: 0, timeoutDown: 0, cancelled: 0, missed: 0, void: 0 }, samples: { m5Missed: 0, m15Missed: 0 } });
+    out: { target: 0, settledWon: 0, settledLost: 0, settledOther: 0, timeoutUp: 0, timeoutDown: 0, cancelled: 0, missed: 0, void: 0, flagged: 0 }, samples: { m5Missed: 0, m15Missed: 0 } });
   const by = {};
   for (const r of rows) {
     const s = by[r.setup] = by[r.setup] || blank(r.setup); const miss = String(r.miss || '');
     if (/(^|,)m5(,|$)/.test(miss)) s.samples.m5Missed++; if (/(^|,)m15(,|$)/.test(miss)) s.samples.m15Missed++;
+    if (r.flag) { s.out.flagged++; continue; } // opened from an input later found to be wrong (see the pregame table): shown, never scored
     if (r.status === 'open') { s.open++; continue; }
     if (r.status === 'void') { s.out.void++; continue; }
     if (r.status === 'missed') { s.out.missed++; continue; }
