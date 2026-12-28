@@ -4,22 +4,25 @@
 
 import core from '../../assets/core.js'; // the score model and the quote rules, shared with the page and the server
 
+// life: seconds a timed plan runs before it is closed at the bid. A setup without one is held to the result. The deadline
+// of a paper trade is always worked out from this table (exitBy), and a trade is refused at the door (entryCheck) if its
+// deadline does not match, so a plan that says "or after 6 minutes" cannot be saved without the 6 minutes.
 export const SETUPS = {
   // Named for what it measures. It fires when the pre-game underdog's ask crosses 62¢, which usually means it has taken
   // the lead but not always: it has fired with the side behind 7-10. The scoreboard lead at entry is kept on each trade
   // (ctx.lead), so a true "takes the lead" rule can be scored from the record before anyone relies on it.
   nfl_dog_lead: { label: 'NFL pre-game underdog crosses 62¢', push: true, basis: 'Past games: 137 like this, 84% reached 80¢ before the end.' },
-  nba_recovery: { label: 'NBA favourite behind, priced under the score model', push: true, basis: 'New setup with no record yet. A plain "buy the favourite when it dips" lost in past games, so this one also needs the model to disagree with the price.' },
+  nba_recovery: { label: 'NBA favourite behind, priced under the score model', life: 40 * 60, push: true, basis: 'New setup with no record yet. A plain "buy the favourite when it dips" lost in past games, so this one also needs the model to disagree with the price.' },
   half_dog: { label: 'Pre-game underdog level around halftime, held to the result', push: false, basis: 'From 2,194 past games: an NBA underdog priced 40 to 50¢ at halftime won 55% of 96 (+9¢ a contract), NFL 50% of 32. The edge was smaller in the more recent games, so this runs on paper until it has its own record.' },
-  score_follow: { label: 'Price lagging a score change', push: false, basis: 'New setup with no record yet. Checked once a minute, so most lags are gone before it sees them.' },
-  tennis_reprice: { label: 'Tennis price under the live model after a set', push: true, basis: 'New setup with no record yet.' },
-  injury_news: { label: 'Late injury news', push: false, basis: 'Measures how far the price moves after the report changes.' },
+  score_follow: { label: 'Price lagging a score change', life: 6 * 60, push: false, basis: 'New setup with no record yet. Checked once a minute, so most lags are gone before it sees them.' },
+  tennis_reprice: { label: 'Tennis price under the live model after a set', life: 45 * 60, push: true, basis: 'New setup with no record yet.' },
+  injury_news: { label: 'Late injury news', life: 20 * 60, push: false, basis: 'Measures how far the price moves after the report changes.' },
   ufc_fav: { label: 'UFC favourite at the bell', push: false, basis: 'Not a tip. Buys every favourite on paper when the bout before it ends and holds to the result, to keep our own record of how often favourites win at each price.' },
-  ufc_flow: { label: 'UFC money piling onto one fighter, sold 15 minutes later', push: false, basis: 'A test, not a tip: when 70% or more of the last 10 minutes of Kalshi money is on one fighter, does the price keep going that way?' },
+  ufc_flow: { label: 'UFC money piling onto one fighter, sold 15 minutes later', life: 15 * 60, push: false, basis: 'A test, not a tip: when 70% or more of the last 10 minutes of Kalshi money is on one fighter, does the price keep going that way?' },
   ufc_flow_hold: { label: 'UFC money piling onto one fighter, held to the result', push: false, basis: 'The same trigger held to the end: does the fighter the money piled onto actually win more often than the price said?' },
-  nfl_flow: { label: 'NFL money piling onto one team, sold 15 minutes later', push: false, basis: 'A test, not a tip: when 70% or more of the last 10 minutes of Kalshi money is on one team, does the price keep going that way?' },
+  nfl_flow: { label: 'NFL money piling onto one team, sold 15 minutes later', life: 15 * 60, push: false, basis: 'A test, not a tip: when 70% or more of the last 10 minutes of Kalshi money is on one team, does the price keep going that way?' },
   nfl_flow_hold: { label: 'NFL money piling onto one team, held to the result', push: false, basis: 'The same trigger held to the end: does the team the money piled onto win more often than the price said?' },
-  whale_add: { label: 'Big whale add', push: false, basis: 'Measures whether the price moves the whale\'s way after we see the add.' },
+  whale_add: { label: 'Big whale add', life: 60 * 60, mark: true, push: false, basis: 'Measures whether the price moves the whale\'s way after we see the add.' },
 };
 
 const r2 = (x) => Math.round(x * 100) / 100;
@@ -27,6 +30,27 @@ const r3 = (x) => Math.round(x * 1000) / 1000;
 const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
 const mid = (b, a) => (num(b) !== null && num(a) !== null && a > 0 ? (b + a) / 2 : null);
 export const cents = (x) => Math.round(x * 100) + '¢';
+
+// When a plan opened now must be out: now plus the setup's life, or null for a setup that is held to the result.
+export const exitBy = (setup, now) => { const S = SETUPS[setup]; return S && S.life ? now + S.life : null; };
+// Is this plan fit to be saved and announced? Returns null when it is, otherwise the reason it is refused.
+// Checked for every setup in one place, before anything is written or any phone is told:
+// a known setup, a deadline that matches the setup's life (or none for a held one), and an entry at a real ask that is
+// not crossed by its own bid. A whale add is the exception on the last point: it follows Polymarket's price and is
+// scored as a mark-out, not as a trade at a quote.
+export function entryCheck(f, now) {
+  const S = f ? SETUPS[f.setup] : null; if (!S) return 'unknown setup';
+  if (!(num(f.entry) > 0 && f.entry < 1)) return 'no entry price';
+  if (S.life) { if (num(f.deadline) === null || f.deadline <= now || f.deadline > now + S.life + 60) return 'timed setup without its deadline'; }
+  else if (f.deadline !== null && f.deadline !== undefined) return 'held setup with a deadline';
+  if (S.mark) return null;
+  const q = core.buyable(f.quote || null); if (!q.ok) return q.why === 'crossed' ? 'crossed quote' : 'no ask';
+  if (Math.abs(q.ask - f.entry) > 1e-9) return 'entry is not the ask';
+  return null;
+}
+// Ids the same trade would have had before trades were keyed by market ticker ('a' or 'b' in place of the ticker).
+// A row saved under one of them, for the same market, is the same trade and must not be opened again.
+export const legacyIds = (f) => (f && f.ticker && typeof f.id === 'string' && f.id.indexOf('|' + f.ticker + '|') > 0 ? ['a', 'b'].map((k) => f.id.replace('|' + f.ticker + '|', '|' + k + '|')) : []);
 
 export const MODEL_VERSION = core.MODEL_VERSION;
 export const phi = core.phi; export const phiInv = core.phiInv;
@@ -42,7 +66,7 @@ export function gameSignals(g, prev, preA, now) {
   const f = fracLeft(g.lg, g.period, g.clock);
   const S = (k) => ({ bid: k === 'a' ? num(g.ab) : num(g.bb), ask: k === 'a' ? num(g.aa) : num(g.ba), name: (k === 'a' ? g.an : g.bn) || (k === 'a' ? g.a : g.b), ticker: k === 'a' ? g.at : g.bt, model: k === 'a' ? mA : r3(1 - mA), lead: k === 'a' ? g.sa - g.sb : g.sb - g.sa });
   const P = (k) => (prev ? { bid: k === 'a' ? num(prev.a_bid) : num(prev.b_bid), ask: k === 'a' ? num(prev.a_ask) : num(prev.b_ask) } : null);
-  const base = (setup, k, extra) => Object.assign({ setup, lg: g.lg, event: g.event, side: k, name: S(k).name, ticker: S(k).ticker || null, title: (g.an || g.a) + ' v ' + (g.bn || g.b), url: '/#m=' + g.event, entry: S(k).ask, model: S(k).model, t: now }, extra);
+  const base = (setup, k, extra) => Object.assign({ setup, lg: g.lg, event: g.event, side: k, name: S(k).name, ticker: S(k).ticker || null, title: (g.an || g.a) + ' v ' + (g.bn || g.b), url: '/#m=' + g.event, entry: S(k).ask, quote: { bid: S(k).bid, ask: S(k).ask }, model: S(k).model, t: now, deadline: exitBy(setup, now) }, extra);
   const score = g.sa + '-' + g.sb + ', ' + (g.period > 4 ? 'OT' : 'Q' + g.period);
   const pfav = Math.max(preA, 1 - preA); const fav = preA >= 0.5 ? 'a' : 'b'; const dog = fav === 'a' ? 'b' : 'a';
 
@@ -50,14 +74,14 @@ export function gameSignals(g, prev, preA, now) {
   if (g.lg === 'nfl' && pfav <= 0.62) {
     const s = S(dog); const p = P(dog);
     if (s.ask !== null && s.ask >= 0.62 && s.ask <= 0.72 && p && p.ask !== null && p.ask < 0.62) {
-      out.push(base('nfl_dog_lead', dog, { id: 'nfl_dog_lead|' + g.event, target: 0.8, deadline: null, ctx: { lead: s.lead }, why: s.name + ' were ' + cents(1 - pfav) + ' before the game and are now ' + cents(s.ask) + ' (' + score + '). Plan: sell at 80¢, otherwise hold to the end.' }));
+      out.push(base('nfl_dog_lead', dog, { id: 'nfl_dog_lead|' + g.event, target: 0.8, ctx: { lead: s.lead }, why: s.name + ' were ' + cents(1 - pfav) + ' before the game and are now ' + cents(s.ask) + ' (' + score + '). Plan: sell at 80¢, otherwise hold to the end.' }));
     }
   }
   // 2) NBA: a clear pre-game favourite is behind with plenty of game left, and the price is under what the score model says.
   if (g.lg === 'nba' && pfav >= 0.62 && f !== null && f >= 0.4) {
     const s = S(fav); const behind = -s.lead;
     if (s.ask !== null && behind >= 6 && behind <= 14 && s.model - s.ask >= 0.04) {
-      out.push(base('nba_recovery', fav, { id: 'nba_recovery|' + g.event, target: Math.min(0.95, r2(s.ask + 0.12)), deadline: now + 40 * 60, ctx: { maxBehind: 20 },
+      out.push(base('nba_recovery', fav, { id: 'nba_recovery|' + g.event, target: Math.min(0.95, r2(s.ask + 0.12)), ctx: { maxBehind: 20 },
         why: s.name + ' were ' + cents(pfav) + ' before the game, trail by ' + behind + ' (' + score + ') and cost ' + cents(s.ask) + '. Score model says ' + Math.round(s.model * 100) + '%. Plan: sell 12¢ higher, out if the gap reaches 20 points or after 40 minutes.' }));
     }
   }
@@ -65,7 +89,7 @@ export function gameSignals(g, prev, preA, now) {
   //     The market tends to keep pricing the pre-game favourite as the better team after the game has said otherwise.
   if (f !== null && f >= 0.4 && f <= 0.5 && 1 - pfav <= 0.41) {
     const s = S(dog);
-    if (s.ask !== null && s.ask >= 0.4 && s.ask < 0.5) out.push(base('half_dog', dog, { id: 'half_dog|' + g.event, target: null, deadline: null,
+    if (s.ask !== null && s.ask >= 0.4 && s.ask < 0.5) out.push(base('half_dog', dog, { id: 'half_dog|' + g.event, target: null,
       why: s.name + ' were ' + cents(1 - pfav) + ' before the game and cost ' + cents(s.ask) + ' around halftime (' + score + '). Held to the result.' }));
   }
   // 3) Either league: the score changed since last minute and the price moved less than half of what the model did.
@@ -76,7 +100,7 @@ export function gameSignals(g, prev, preA, now) {
       const m0 = mid(p.bid, p.ask); const m1 = mid(s.bid, s.ask);
       if (s.ask !== null && m0 !== null && m1 !== null && dM >= 0.04 && m1 - m0 <= 0.5 * dM && s.model - s.ask >= 0.03) {
         const target = r2(Math.min(s.model, s.ask + 0.6 * (dM - Math.max(0, m1 - m0))));
-        if (target >= s.ask + 0.02) out.push(base('score_follow', k, { id: 'score_follow|' + g.event + '|' + (s.ticker || k) + '|' + (k === 'a' ? g.sa + '-' + g.sb : g.sb + '-' + g.sa), target, // this market, its own score first: the same whichever way round the game is listed deadline: now + 6 * 60,
+        if (target >= s.ask + 0.02) out.push(base('score_follow', k, { id: 'score_follow|' + g.event + '|' + (s.ticker || k) + '|' + (k === 'a' ? g.sa + '-' + g.sb : g.sb + '-' + g.sa), target, // the id names this market with its own score first, so it is the same whichever way round the game is listed
           why: 'Score went to ' + score + '. Model moved ' + Math.round(dM * 100) + ' points for ' + s.name + ', price moved ' + Math.round((m1 - m0) * 100) + '¢. Plan: sell at ' + cents(target) + ' or after 6 minutes.' }));
       }
     }
@@ -91,7 +115,7 @@ export function fightSignals(g, now) {
   const k = mA >= 0.5 ? 'a' : 'b'; const ask = k === 'a' ? num(g.aa) : num(g.ba); const name = k === 'a' ? g.an : g.bn;
   if (ask === null || ask < 0.5 || ask >= 0.97) return [];
   return [{ id: 'ufc_fav|' + g.event, setup: 'ufc_fav', lg: 'ufc', event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event,
-    entry: ask, model: null, target: null, deadline: null, t: now, ctx: { card: g.card || null }, why: name + ' is the favourite at ' + cents(ask) + ' as the bout before it ends. Held to the result.' }];
+    entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask }, model: null, target: null, deadline: exitBy('ufc_fav', now), t: now, ctx: { card: g.card || null }, why: name + ' is the favourite at ' + cents(ask) + ' as the bout before it ends. Held to the result.' }];
 }
 // UFC money test: at least $10k traded on a bout in the last 10 minutes with 70% or more of it on one fighter.
 // Opened once per fighter before the fight and once per round, two ways: sold after 15 minutes, and held to the result.
@@ -101,12 +125,12 @@ export function flowSignals(g, now) {
   const k = a >= b ? 'a' : 'b'; const share = Math.max(a, b) / tot; if (share < 0.7) return [];
   const ask = k === 'a' ? num(g.aa) : num(g.ba); if (ask === null || ask < 0.1 || ask > 0.9) return [];
   const name = k === 'a' ? g.an : g.bn; const phase = g.state === 'live' ? (nfl ? 'q' : 'r') + (g.period || 0) : 'pre';
-  const base = { lg: g.lg, event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event, entry: ask, model: null, target: null, t: now, ctx: { card: g.card || null, share: r2(share), usd: Math.round(tot), phase },
+  const base = { lg: g.lg, event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event, entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask }, model: null, target: null, t: now, ctx: { card: g.card || null, share: r2(share), usd: Math.round(tot), phase },
     why: '$' + Math.round(Math.max(a, b) / 1000) + 'k of the $' + Math.round(tot / 1000) + 'k traded on Kalshi in the last 10 minutes was on ' + name + ' (' + Math.round(share * 100) + '%), ' + (phase === 'pre' ? 'before the start' : (nfl ? 'in quarter ' : 'in round ') + (g.period || '?')) + '. Bought at ' + cents(ask) + '.' };
   // Once per market per phase. Keyed by the market ticker, not by 'a' or 'b': when the two sides swap places the same
   // team must not be opened twice, and the other team's signal must not be mistaken for one already taken.
   const mk = (k === 'a' ? g.at : g.bt) || k;
-  return [Object.assign({ id: g.lg + '_flow|' + g.event + '|' + mk + '|' + phase, setup: g.lg + '_flow', deadline: now + 15 * 60 }, base), Object.assign({ id: g.lg + '_flow_hold|' + g.event + '|' + mk + '|' + phase, setup: g.lg + '_flow_hold', deadline: null }, base)];
+  return [Object.assign({ id: g.lg + '_flow|' + g.event + '|' + mk + '|' + phase, setup: g.lg + '_flow', deadline: exitBy(g.lg + '_flow', now) }, base), Object.assign({ id: g.lg + '_flow_hold|' + g.event + '|' + mk + '|' + phase, setup: g.lg + '_flow_hold', deadline: exitBy(g.lg + '_flow_hold', now) }, base)];
 }
 // Our own UFC record from those paper trades: how often favourites won at each price, and what rolling the two
 // biggest favourites of each card into each other ("a 2x parlay") actually returned.
@@ -137,7 +161,7 @@ export function tennisSignals(m, now) {
     if (fair - ask - fee < 0.06) continue;
     const target = r2(fair - 0.01); if (target < ask + 0.03) continue;
     out.push({ id: 'tennis_reprice|' + m.event + '|' + nSets, setup: 'tennis_reprice', lg: 'tennis', event: m.event, side: k, name: m[k].name, ticker: m[k].ticker || null, title: m.a.name + ' v ' + m.b.name, url: '/#m=' + m.event,
-      entry: ask, model: r3(fair), target, deadline: now + 45 * 60, t: now, ctx: { sets: nSets },
+      entry: ask, quote: { bid: num(m[k].bid), ask }, model: r3(fair), target, deadline: exitBy('tennis_reprice', now), t: now, ctx: { sets: nSets },
       why: m[k].name + ' cost ' + cents(ask) + ' in set ' + nSets + '. Live model says ' + Math.round(fair * 100) + '%. Plan: sell at ' + cents(target) + ', out when this set ends or after 45 minutes.' });
   }
   return out;
@@ -176,10 +200,14 @@ export function manage(sig, q, now, opt) {
   if (q && q.result === 'scalar' && num(q.settle) !== null) return done('settled', q.settle); // a draw or no contest: the exchange pays a set amount, usually 50¢
   const at = q && num(q.at) !== null ? q.at : now;
   const sell = q ? core.sellable({ bid: q.bid, ask: q.ask, size: q.size, at }, now, SAMPLE_TOL) : { ok: false, why: 'missing' };
+  // A bid whose size is not known is a mark, not a sale: it moves "last", the high and the low, and nothing else. Every
+  // price that is booked (a sample, a target, a stop, a timed exit) needs contracts known to be behind it. The one
+  // exception is a whale add, which follows Polymarket's price and is reported as a mark-out.
+  const sized = !!q && (num(q.size) !== null || !!(SETUPS[sig.setup] && SETUPS[sig.setup].mark)); const fill = sell.ok && sized;
   const miss = String(sig.miss || '').split(',').filter(Boolean); const addMiss = (k) => { if (miss.indexOf(k) < 0) { miss.push(k); up.miss = miss.join(','); } };
   for (const [k, due] of [['m5', 300], ['m15', 900]]) {
     if (num(sig[k]) !== null || miss.indexOf(k) >= 0) continue; const dueT = sig.t + due;
-    if (sell.ok && at >= dueT && at <= dueT + SAMPLE_TOL) { up[k] = sell.bid; up[k + '_t'] = at; }
+    if (sell.ok && sized && at >= dueT && at <= dueT + SAMPLE_TOL) { up[k] = sell.bid; up[k + '_t'] = at; }
     else if (now > dueT + SAMPLE_TOL) addMiss(k); // nobody looked in time: say so, do not fill it in later
   }
   const inLife = !sig.deadline || at <= sig.deadline;
@@ -189,17 +217,14 @@ export function manage(sig, q, now, opt) {
     if (inLife) {
       if (num(sig.hi) === null || bid > sig.hi) up.hi = bid;
       if (num(sig.lo) === null || bid < sig.lo) up.lo = bid;
-      // A target counts as hit only on a bid known to have contracts behind it. A feed that does not say how many
-      // (an older build of the app, a source with no depth) can move the high and low, never fill the paper sale.
-      const sized = num(q.size) !== null || sig.setup === 'whale_add';
-      if (num(sig.target) !== null && bid >= sig.target - 1e-9 && sized) return done('target', sig.target);
-      if (ctx.maxBehind && num(q.behind) !== null && q.behind >= ctx.maxBehind) return done('invalid', bid);
-      if (ctx.sets && num(q.sets) !== null && q.sets > ctx.sets) return done('deadline', bid);
+      if (fill && num(sig.target) !== null && bid >= sig.target - 1e-9) return done('target', sig.target);
+      if (fill && ctx.maxBehind && num(q.behind) !== null && q.behind >= ctx.maxBehind) return done('invalid', bid);
+      if (fill && ctx.sets && num(q.sets) !== null && q.sets > ctx.sets) return done('deadline', bid);
     }
-    if (sig.deadline && at >= sig.deadline && at <= sig.deadline + SAMPLE_TOL) return done('deadline', bid);
+    if (fill && sig.deadline && at >= sig.deadline && at <= sig.deadline + SAMPLE_TOL) return done('deadline', bid);
   }
   if (sig.deadline && now > sig.deadline + SAMPLE_TOL) { // the exit window has closed without a price that could be sold into
-    addMiss('exit:' + (sell.ok ? 'late' : sell.why)); return done('missed', null);
+    addMiss('exit:' + (sell.ok ? (sized ? 'late' : 'nosize') : sell.why)); return done('missed', null);
   }
   // A hold-to-result trade with no quote and no confirmed result waits. It is thrown out only after three days without an answer.
   if (!expiryOnly && !sig.deadline && (!q || (num(q.bid) === null && num(q.ask) === null)) && age > 3 * 86400) return done('void', null);

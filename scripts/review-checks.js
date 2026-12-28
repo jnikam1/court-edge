@@ -10,13 +10,13 @@ let sqlite = null; try { sqlite = require('node:sqlite'); } catch (e) { sqlite =
 async function logger(tag, opts) {
   const o = opts || {}; const db = new sqlite.DatabaseSync(':memory:'); const hooks = {};
   const st = (sql, args) => ({ bind: (...a) => st(sql, a), sql, first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
-  const env = Object.assign({ APP_URL: 'https://app.test', DB: { prepare: (sql) => st(sql, []), batch: async (list) => { if (hooks.failBatch && hooks.failBatch(list)) throw new Error('D1 batch failed'); db.exec('BEGIN'); try { const out = list.map((x) => x.go()); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } } } }, o.env || {});
+  const env = Object.assign({ APP_URL: 'https://app.test', DB: { prepare: (sql) => { const x = st(sql, []); if (hooks.failRun && hooks.failRun(sql)) x.run = async () => { throw new Error('D1_ERROR: storage temporarily unavailable'); }; return x; }, batch: async (list) => { if (hooks.failBatch && hooks.failBatch(list)) throw new Error('D1 batch failed'); db.exec('BEGIN'); try { const out = list.map((x) => x.go()); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } } } }, o.env || {});
   const mod = await import(path.join(root, 'worker/src/index.js') + '?' + tag); const worker = mod.default;
   const S = { db, env, mod, worker, hooks, clock: o.start || 1798000200000, app: {}, kalshi: {}, kalshiDown: false, pushStatus: 201, pushes: [], calls: [] };
   const realFetch = global.fetch; const realNow = Date.now;
   global.fetch = async (u) => { u = String(u); S.calls.push(u);
     if (u.indexOf('app.test') >= 0) { const k = Object.keys(S.app).find((x) => u.indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? S.app[k] : {}) }; }
-    if (u.indexOf('kalshi.com') >= 0 && u.indexOf('/markets?') >= 0) { if (hooks.onKalshi) await hooks.onKalshi(u); if (hooks.lag) S.clock += hooks.lag; if (S.kalshiDown) return { ok: false, status: 503, json: async () => ({}) };
+    if (u.indexOf('kalshi.com') >= 0 && u.indexOf('/markets?') >= 0) { if (hooks.onKalshi) await hooks.onKalshi(u); if (hooks.lag) S.clock += hooks.lag; if (S.kalshiDown || (hooks.kalshiFail && hooks.kalshiFail(u))) return { ok: false, status: 503, json: async () => ({}) };
       const t = /tickers=([^&]+)/.exec(u); const want = t ? decodeURIComponent(t[1]).split(',') : []; return { ok: true, status: 200, json: async () => ({ markets: want.filter((k) => S.kalshi[k]).map((k) => Object.assign({ ticker: k, status: 'active', result: '' }, S.kalshi[k])) }) }; }
     if (u.indexOf('kalshi.com') >= 0) { const tk = decodeURIComponent(u.split('/markets/')[1] || ''); return { ok: true, status: 200, json: async () => ({ market: Object.assign({ result: '' }, S.kalshi[tk] || {}) }) }; }
     if (u.indexOf('gamma-api') >= 0) return { ok: true, status: 200, json: async () => (u.indexOf('closed=true') >= 0 ? S.gammaClosed : S.gamma) || [] };
@@ -143,9 +143,11 @@ async function logger(tag, opts) {
       assert.strictEqual(S.pushes.length, 1, 'tried once'); assert.strictEqual(n1.push.delivered, 0); assert.strictEqual(n1.push.retry, 1);
       const job = S.db.prepare("SELECT * FROM jobs WHERE note IS NOT NULL").get(); assert.ok(job && job.done === null && job.tries === 1 && job.next > S.now() - 60, 'the alert is still queued, to be tried again');
       assert.ok(S.db.prepare("SELECT fired FROM rules").get().fired > 0, 'the rule is marked reached in the same step that queued its alert');
-      S.pushStatus = 201; await S.run(); assert.strictEqual(S.pushes.length, 2, 'sent again a minute later'); assert.ok(S.db.prepare("SELECT done FROM jobs WHERE note IS NOT NULL").get().done > 0);
-      await S.run(); await S.run(); await S.run(); assert.strictEqual(S.pushes.length, 2, 'and not again once delivered'); assert.strictEqual(S.db.prepare("SELECT COUNT(*) n FROM jobs WHERE note IS NOT NULL").get().n, 1, 'one alert, one job');
+      S.pushStatus = 201; await S.run(); assert.strictEqual(S.pushes.length, 2, 'sent again a minute later');
+      const j2 = S.db.prepare("SELECT * FROM jobs WHERE note IS NOT NULL").get(); assert.ok(j2.sent > 0 && j2.done === null && j2.got === null, 'the push service took the wake-up; the alert itself is not delivered until the phone says it showed it');
       const mine = (await S.post('/latest', { endpoint: phone, v: 2 })).body.notes; assert.strictEqual(mine.filter((x) => x.kind === 'price').length, 1); assert.ok(mine[0].mine && /81¢ bid/.test(mine[0].body));
+      await S.post('/ack', { endpoint: phone, ids: [mine[0].id] }); assert.ok(S.db.prepare("SELECT done FROM jobs WHERE note IS NOT NULL").get().done > 0);
+      for (let k = 0; k < 14; k++) await S.run(); assert.strictEqual(S.pushes.length, 2, 'and not again once delivered'); assert.strictEqual(S.db.prepare("SELECT COUNT(*) n FROM jobs WHERE note IS NOT NULL").get().n, 1, 'one alert, one job');
       // a phone that is gone is removed, and its queue is closed
       await S.post('/rules', { endpoint: phone, id: 'r2', ticker: TK, title: 'again', op: 'bid>=', price: 0.7 }); S.pushStatus = 410; await S.run();
       assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM subs').get().n, 0); assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE done IS NULL').get().n, 0);
@@ -208,14 +210,14 @@ async function logger(tag, opts) {
   await check('2a scheduling: with no quote in the window the sample is marked missed and the exit has no result; a late quote is never backfilled or counted as a target hit', async () => {
     const sig = { t: 0, setup: 'nfl_flow', entry: 0.64, deadline: 900 };
     let s = Object.assign({}, sig); Object.assign(s, B.manage(s, { bid: 0.6, ask: 0.62, at: 600 }, 600)); assert.strictEqual(s.m5, undefined, 'a 10-minute quote is not the 5-minute sample'); assert.strictEqual(s.miss, 'm5');
-    const late = B.manage(s, { bid: 0.75, ask: 0.77, at: 1200 }, 1200); assert.strictEqual(late.status, 'missed'); assert.strictEqual(late.exit, null); assert.strictEqual(late.net, null); assert.strictEqual(late.m15, undefined); assert.strictEqual(late.miss, 'm5,m15,exit:late');
+    const late = B.manage(s, { bid: 0.75, ask: 0.77, size: 30, at: 1200 }, 1200); assert.strictEqual(late.status, 'missed'); assert.strictEqual(late.exit, null); assert.strictEqual(late.net, null); assert.strictEqual(late.m15, undefined); assert.strictEqual(late.miss, 'm5,m15,exit:late');
     // a target reached only by a quote from after the deadline does not count
     const tg = { t: 0, setup: 'score_follow', entry: 0.5, target: 0.6, deadline: 360 };
     assert.strictEqual(B.manage(tg, { bid: 0.62, ask: 0.64, size: 50, at: 1200 }, 1200).status, 'missed'); assert.strictEqual(B.manage(tg, { bid: 0.62, ask: 0.64, size: 50, at: 300 }, 300).status, 'target', 'in time, it does');
     // the quote's own time decides, not when we happened to run
-    assert.strictEqual(B.manage(sig, { bid: 0.55, ask: 0.57, at: 880 }, 905).status, undefined, 'a quote from before the deadline does not close it');
-    assert.strictEqual(B.manage(sig, { bid: 0.55, ask: 0.57, at: 905 }, 905).status, 'deadline');
-    const samp = B.manage({ t: 0, setup: 'ufc_fav', entry: 0.6, deadline: null }, { bid: 0.61, ask: 0.63, at: 310 }, 315); assert.strictEqual(samp.m5, 0.61); assert.strictEqual(samp.m5_t, 310);
+    assert.strictEqual(B.manage(sig, { bid: 0.55, ask: 0.57, size: 25, at: 880 }, 905).status, undefined, 'a quote from before the deadline does not close it');
+    assert.strictEqual(B.manage(sig, { bid: 0.55, ask: 0.57, size: 25, at: 905 }, 905).status, 'deadline');
+    const samp = B.manage({ t: 0, setup: 'ufc_fav', entry: 0.6, deadline: null }, { bid: 0.61, ask: 0.63, size: 25, at: 310 }, 315); assert.strictEqual(samp.m5, 0.61); assert.strictEqual(samp.m5_t, 310);
     assert.strictEqual(B.SAMPLE_TOL, 90);
   });
 
@@ -269,7 +271,7 @@ async function logger(tag, opts) {
     assert.strictEqual(Core.pregame([{ t: start - 9 * 3600, bid: 0.6, ask: 0.62 }], start), null, 'nine hours before is too old'); assert.strictEqual(Core.pregame([{ t: start - 60, bid: 0.6, ask: null }], start), null, 'one-sided');
     assert.strictEqual(Core.pregame([{ t: start - 60, bid: 0.7, ask: 0.6 }], start), null, 'crossed'); assert.strictEqual(Core.pregame([{ t: start - 60, bid: 0.3, ask: 0.7 }], start), null, 'too wide to be a price');
     assert.deepStrictEqual(Core.pregame([{ t: start - 60, p: 0.41 }], start), { p: 0.41, t: start - 60 }, 'a chart point is taken as it is');
-    assert.ok(/core\.pregame\(path\.map/.test(fs.readFileSync(path.join(root, 'lib', 'sports.js'), 'utf8')), 'the server uses it'); assert.ok(/core\.pregame\(mine, g\.start \|\| null\)/.test(fs.readFileSync(path.join(root, 'worker', 'src', 'index.js'), 'utf8')), 'the logger uses it');
+    { const sp = fs.readFileSync(path.join(root, 'lib', 'sports.js'), 'utf8'); assert.ok(/const pg = core\.pregame\(\(d\.candlesticks \|\| \[\]\)\.map/.test(sp) && /const pq = live \? await pregameQuote\(L, g\) : undefined;/.test(sp) && !/core\.pregame\(path\.map/.test(sp), 'the server uses it'); } assert.ok(/core\.pregame\(mine, g\.start \|\| null\)/.test(fs.readFileSync(path.join(root, 'worker', 'src', 'index.js'), 'utf8')), 'the logger uses it');
     assert.strictEqual(Core.pregame([{ t: start - 120, bid: 0.79, ask: 0.81 }, { t: start + 30, bid: 0.2, ask: 0.25 }], start).p, 0.8, 'thirty seconds after the start is after the start: no grace minute');
     if (!sqlite) return; const S = await logger('pre', { env: { EVERY: '1' } }); const KC = 'KXNFLGAME-26DEC27KCDEN-KC'; const DEN = 'KXNFLGAME-26DEC27KCDEN-DEN';
     try { // logged pre-game with Kansas City first at 70¢; in play the order has flipped. Denver, the 30¢ side, crossing 62¢ is the underdog rule firing, not the favourite.
@@ -376,11 +378,11 @@ async function logger(tag, opts) {
     assert.deepStrictEqual(mk(legacy)(pos).map((r) => r.id), ['L1'], 'alerts from before tagging: only the one at exactly the position\'s level, on its market');
     assert.strictEqual(legacy.find((r) => r.id === 'L4').pos, null, 'an alert you set yourself an hour later at the very same price is yours, not the position\'s');
     assert.deepStrictEqual(mk([{ id: 'M', pos: null, event: 'E', ticker: 'E-A', op: 'bid>=', price: 0.8 }])(pos), [], 'and one marked as yours is never taken, whatever its price');
-    assert.ok(/var close = function \(status, exit\) \{ x\.status = status; x\.exit = exit; rules\.forEach/.test(js) && /var rules = posRules\(x\);/.test(js), 'closing a position removes only those');
+    assert.ok(/var close = function \(status, exit, quoteAt\) \{ x\.status = status; x\.exit = exit; [^\n]*?rules\.forEach\(function \(r\) \{ dropRule\(r\.id\); \}\);/.test(js) && /var rules = posRules\(x\);/.test(js), 'closing a position removes only those');
     assert.ok(!/r\.event === x\.event && r\.side === x\.side && \(r\.op === 'bid>=' \|\| r\.op === 'bid<='\)/.test(js), 'the old "every sell alert on this side" sweep is gone');
     // paused stays paused
-    assert.ok(/if \(edit\) \{ r = edit;[^\n]*if \(!r\.paused\) sendRule\(r\);/.test(js), 'editing keeps the same alert and does not send a paused one'); assert.ok(!/if \(edit\) dropRule\(edit\.id\); var r = addRule/.test(js));
-    assert.ok(/if \(r\.paused\) \{ if \(x && !x\.fired\) lg\('\/rules\/delete'/.test(js), 'a paused alert found armed on the logger is disarmed there');
+    assert.ok(/if \(edit\) \{ r = edit;[^\n]*syncRule\(r\.id\); \}/.test(js) && /var want = !!r && !r\.fired && !r\.paused;/.test(js), 'editing keeps the same alert and does not send a paused one'); assert.ok(!/if \(edit\) dropRule\(edit\.id\); var r = addRule/.test(js));
+    assert.ok(/if \(want \|\| \(x && !x\.fired\)\) \{[^\n]*syncRule\(r\.id\); \}/.test(js), 'a paused alert found armed on the logger is disarmed there');
     assert.ok(/if \(r\) \{ if \(Math\.abs\(r\.price - o\[1\]\) > 1e-9\) \{[^\n]*if \(!r\.paused\) sendRule\(r\);/.test(js), 'changing a level keeps a paused alert paused');
     // freshness: a list that failed to refresh keeps its age, and a market gone from a complete list is dropped
     const D = { now }; const Q = { by: {}, at: {}, seen: {} }; const leagueOf = (ev) => (/^KXNBA/.test(ev) ? 'nba' : /^KXNFL/.test(ev) ? 'nfl' : null);
@@ -518,7 +520,7 @@ async function logger(tag, opts) {
     assert.strictEqual(Sp.outcomeOrder(['Yes', 'No'], g), null, 'not team names: no price at all'); assert.strictEqual(Sp.outcomeOrder(['Celtics', 'Celtics'], g), null); assert.strictEqual(Sp.outcomeOrder(['Celtics'], g), null); assert.strictEqual(Sp.outcomeOrder(null, g), null);
     assert.strictEqual(Sp.outcomeOrder(['Los Angeles Lakers', 'Los Angeles Clippers'], { a: { name: 'Lakers', full: 'Los Angeles Lakers', code: 'LAL' }, b: { name: 'Clippers', full: 'Los Angeles Clippers', code: 'LAC' } }).join(), '0,1', 'two teams from one city are told apart by name');
     const src = fs.readFileSync(path.join(root, 'lib', 'sports.js'), 'utf8');
-    assert.ok(/price: turn\(prices\), bid: turn\(sell\), names: turn\(names\), matched: !!ix/.test(src), 'every Polymarket figure goes through the same turn'); assert.ok(/x\.day === day && \(has\(x, m\[2\], m\[3\]\) \|\| has\(x, m\[3\], m\[2\]\)\)/.test(src), 'a slug only matches the game on its own date');
+    assert.ok(/price: turn\(raw\.prices\), bid: turn\(raw\.sell\), names: turn\(raw\.names\), matched: !!ix/.test(src), 'every Polymarket figure goes through the same turn'); assert.ok(/x\.day === day && \(has\(x, m\[2\], m\[3\]\) \|\| has\(x, m\[3\], m\[2\]\)\)/.test(src), 'a slug only matches the game on its own date');
   });
 
   await check('R3 right market: flow trades are keyed by market, so swapping the display order neither doubles Denver nor shuts out Kansas City', async () => {
@@ -549,7 +551,7 @@ async function logger(tag, opts) {
       // a phone that has not yet picked up the new service worker: being handed an alert is the acknowledgement, as before
       await S.post('/rules', { endpoint: phone, id: 'legacy', ticker: tk(30), title: 'Alert 30', op: 'bid>=', price: 0.8 }); S.kalshi[tk(30)] = S.q(0.81, 0.83); await S.run(); await S.post('/ack', { endpoint: phone, ids: [own(l3)[0].id] });
       assert.strictEqual(own(await S.post('/latest', { endpoint: phone })).length, 1); assert.strictEqual(own(await S.post('/latest', { endpoint: phone })).length, 0, 'the old worker is not handed the same alert twice');
-      assert.ok(/await post\('\/ack', \{ endpoint, ids: shown \}\)/.test(sw) && sw.indexOf("post('/ack'") > sw.indexOf('showNotification(n.title'), 'the service worker acknowledges after showing, with the ids it showed');
+      assert.ok(/await post\('\/ack', \{ endpoint, ids: shown \}\)/.test(sw) && sw.indexOf("post('/ack', { endpoint, ids: shown })") > sw.indexOf('showNotification(n.title'), 'the service worker acknowledges after showing, with the ids it showed');
     } finally { S.done(); }
   });
 
@@ -595,7 +597,7 @@ async function logger(tag, opts) {
     assert.ok(/var picked = cur\.event === m\.event && cs\.tk \? Core\.sideOf\(m, cs\.tk\) : null;/.test(js) && /else if \(pos && sideNow\(pos, m\) && \(!picked \|\| picked === sideNow\(pos, m\)\)\)/.test(js), 'the alert sheet opens on the team picked on the page, whatever is held');
     assert.ok(/var kSel = cs\.tk \? Core\.sideOf\(d, cs\.tk\) : null; var favA = kSel \? kSel === 'a' :/.test(js) && /calc\(cur\.d\); quoteStrip\(cur\.d\); chart\(cur\.d\); \}\)/.test(js), 'the chart follows the same pick and redraws when it changes');
     assert.ok(/var DETAIL_BOXES = \['dHead', 'dQuote',/.test(js), 'the quote strip is cleared with the rest of the page on leaving');
-    assert.ok(/st\.price === undefined \|\| st\.qty === undefined \|\| st\.target === undefined \|\| st\.stop === undefined/.test(js), 'a position is not saved from a box that holds no usable number');
+    assert.ok(/if \(!has\(st\.price\) \|\| !has\(st\.qty\) \|\| st\.target === undefined \|\| st\.stop === undefined \|\| !\(st\.price >= 0\.01 && st\.price <= 0\.99\)/.test(js), 'a position is not saved from a box that holds no usable number');
     assert.ok(/box\.appendChild\(el\('div', 'small', 'Read: ' \+/.test(js) && !/el\('span', 'chip', d\.read && d\.read\.title \? d\.read\.title : 'No read'\)/.test(js), 'the read is wrapping text, not a one-line chip');
   });
 
@@ -624,6 +626,305 @@ async function logger(tag, opts) {
       assert.ok(cols('rules').indexOf('checked') >= 0); assert.ok(cols('jobs').indexOf('got') >= 0); assert.deepStrictEqual(cols('pregame'), ['event', 'ticker', 'p', 't']);
       assert.strictEqual(S.db.prepare("SELECT fired FROM rules WHERE id = 'old'").get().fired > 0, true, 'an alert saved before the upgrade still fires'); assert.strictEqual(S.pushes.length, 1); assert.strictEqual(sig(S, 'olds').status, 'open', 'and an open paper trade is still there');
     } finally { S.done(); }
+  });
+
+  // ------------------------------------------------------------------ third review (PR #1 at 032b329)
+  const jsApp = fs.readFileSync(path.join(root, 'assets', 'app.js'), 'utf8'); const cut = (from, to) => { const i = jsApp.indexOf(from); const j = jsApp.indexOf(to, i + 1); assert.ok(i >= 0 && j > i, 'page code not found: ' + from); return jsApp.slice(i, j); };
+  const tick2 = () => new Promise((r) => setImmediate(r)); const settle = async () => { for (let k = 0; k < 6; k++) await tick2(); };
+
+  await check('T1 six-minute exit: a score-follow trade is saved with its deadline and closed at it (−11.5¢ at minute six, not +16.9¢ on a rally in minute seven)', async () => {
+    if (!sqlite) return; const S = await logger('t1six', { env: { EVERY: '1' } }); const EV = 'KXNBAGAME-26DEC28BOSNYK'; const BOS = EV + '-BOS';
+    const g = (o) => Object.assign({ lg: 'nba', event: EV, start: 0, state: 'live', a: 'BOS', b: 'NYK', an: 'Celtics', bn: 'Knicks', at: BOS, bt: EV + '-NYK', ab: 0.49, aa: 0.51, bb: 0.49, ba: 0.51, az: 100, bz: 100, sa: 93, sb: 90, period: 4, clock: 215, book: null }, o);
+    const feed = async (row, mins) => { S.app['/api/sports'] = { t: S.now(), games: [row], inj: [], teams: [], feeds: {} }; const n = await S.run(mins); assert.ok(!n.brainError, n.brainError); return n; };
+    try {
+      const start = S.now() + 60; await feed(g({ start, state: 'upcoming', sa: null, sb: null, period: null, clock: null }), 100);   // an even game before the tip
+      await feed(g({ start, sa: 90, clock: 245 }));                                                                                       // 90-90 late in the fourth
+      const t0 = S.now(); await feed(g({ start }));                                                                                       // 93-90: the model moves, the price has not
+      const get = () => S.db.prepare("SELECT * FROM signals WHERE setup = 'score_follow'").get(); const opened = get();
+      assert.ok(opened, 'the trade is opened'); assert.strictEqual(opened.entry, 0.51); assert.strictEqual(opened.target, 0.7); assert.strictEqual(opened.deadline, t0 + 360, 'saved with the six minutes its plan describes'); assert.ok(/after 6 minutes/.test(opened.why));
+      for (let i = 1; i <= 7; i++) { const bid = i === 7 ? 0.8 : i === 6 ? 0.43 : 0.48; S.kalshi[BOS] = S.q(bid, bid + 0.02, 100); await feed(g({ start, clock: 215 - 25 * i, ab: bid, aa: Math.round((bid + 0.02) * 100) / 100, bb: Math.round((0.98 - bid) * 100) / 100, ba: Math.round((1 - bid) * 100) / 100 })); }
+      const done = get(); assert.strictEqual(done.status, 'deadline'); assert.strictEqual(done.exit, 0.43); assert.strictEqual(done.exit_t, t0 + 360); assert.strictEqual(done.net, -11.5, 'the loss at minute six stands; the 80¢ bid a minute later is not its');
+    } finally { S.done(); }
+  });
+
+  await check('T1 deadlines: every timed setup takes its deadline from one table, and a plan is refused at the door without it (or with a crossed quote, or no ask)', () => {
+    const now = 5000; const timed = Object.keys(B.SETUPS).filter((k) => B.SETUPS[k].life); assert.deepStrictEqual(timed.slice().sort(), ['injury_news', 'nba_recovery', 'nfl_flow', 'score_follow', 'tennis_reprice', 'ufc_flow', 'whale_add']);
+    for (const k of Object.keys(B.SETUPS)) assert.strictEqual(B.exitBy(k, now), B.SETUPS[k].life ? now + B.SETUPS[k].life : null, k);
+    assert.strictEqual(B.exitBy('score_follow', now), now + 360); assert.strictEqual(B.exitBy('nfl_dog_lead', now), null);
+    // every generator's output passes the gate, with the deadline its setup calls for
+    const nba = { lg: 'nba', event: 'N', state: 'live', a: 'BOS', b: 'NYK', an: 'Celtics', bn: 'Knicks', at: 'N-BOS', bt: 'N-NYK', ab: 0.49, aa: 0.51, bb: 0.49, ba: 0.51, sa: 93, sb: 90, period: 4, clock: 215 };
+    const made = [].concat(
+      B.gameSignals(nba, { t: now - 60, a_bid: 0.49, a_ask: 0.51, b_bid: 0.49, b_ask: 0.51, a_score: 90, b_score: 90, period: 4, clock: 245 }, 0.5, now),
+      B.gameSignals({ lg: 'nba', event: 'R', state: 'live', a: 'SAS', b: 'MEM', an: 'Spurs', bn: 'Grizzlies', at: 'R-SAS', bt: 'R-MEM', ab: 0.29, aa: 0.3, bb: 0.7, ba: 0.71, sa: 30, sb: 38, period: 2, clock: 600 }, null, 0.71, now),
+      B.gameSignals({ lg: 'nfl', event: 'F', state: 'live', a: 'DEN', b: 'KC', an: 'Broncos', bn: 'Chiefs', at: 'F-DEN', bt: 'F-KC', ab: 0.62, aa: 0.64, bb: 0.35, ba: 0.37, sa: 10, sb: 7, period: 3, clock: 500 }, { t: now - 60, a_bid: 0.58, a_ask: 0.6, b_bid: 0.39, b_ask: 0.41, a_score: 10, b_score: 7, period: 3, clock: 560 }, 0.4, now),
+      B.flowSignals({ lg: 'nfl', event: 'F', state: 'upcoming', an: 'Broncos', bn: 'Chiefs', at: 'F-DEN', bt: 'F-KC', ab: 0.59, aa: 0.6, bb: 0.4, ba: 0.42, f10: [82000, 18000] }, now),
+      B.fightSignals({ lg: 'ufc', event: 'U', state: 'upcoming', an: 'A', bn: 'B', at: 'U-A', bt: 'U-B', ab: 0.66, aa: 0.67, bb: 0.33, ba: 0.34 }, now));
+    const setups = [...new Set(made.map((x) => x.setup))].sort(); assert.deepStrictEqual(setups, ['nba_recovery', 'nfl_dog_lead', 'nfl_flow', 'nfl_flow_hold', 'score_follow', 'ufc_fav'], 'the fixtures cover these: ' + setups);
+    for (const f of made) { assert.strictEqual(B.entryCheck(f, now), null, f.setup); assert.strictEqual(f.deadline, B.exitBy(f.setup, now), f.setup + ' deadline'); }
+    const sf = made.find((x) => x.setup === 'score_follow'); assert.strictEqual(sf.deadline, now + 360);
+    assert.strictEqual(B.entryCheck(Object.assign({}, sf, { deadline: undefined }), now), 'timed setup without its deadline'); assert.strictEqual(B.entryCheck(Object.assign({}, sf, { deadline: null }), now), 'timed setup without its deadline');
+    assert.strictEqual(B.entryCheck(Object.assign({}, sf, { deadline: now + 3600 }), now), 'timed setup without its deadline', 'nor with somebody else\'s');
+    const hold = made.find((x) => x.setup === 'nfl_dog_lead'); assert.strictEqual(B.entryCheck(Object.assign({}, hold, { deadline: now + 60 }), now), 'held setup with a deadline');
+    assert.strictEqual(B.entryCheck(Object.assign({}, hold, { quote: { bid: 0.68, ask: 0.64 } }), now), 'crossed quote'); assert.strictEqual(B.entryCheck(Object.assign({}, hold, { quote: { bid: 0.6, ask: null } }), now), 'no ask'); assert.strictEqual(B.entryCheck(Object.assign({}, hold, { quote: undefined }), now), 'no ask');
+    assert.strictEqual(B.entryCheck(Object.assign({}, hold, { quote: { bid: 0.6, ask: 0.7 } }), now), 'entry is not the ask'); assert.strictEqual(B.entryCheck(Object.assign({}, hold, { setup: 'made_up' }), now), 'unknown setup');
+    assert.strictEqual(B.entryCheck({ setup: 'whale_add', entry: 0.6, deadline: now + 3600 }, now), null, 'a whale add follows a mark, and says so'); assert.strictEqual(B.SETUPS.whale_add.mark, true);
+    // nothing in the engine sets a deadline by hand any more
+    const src = fs.readFileSync(path.join(root, 'worker', 'src', 'brain.js'), 'utf8') + fs.readFileSync(path.join(root, 'worker', 'src', 'index.js'), 'utf8'); assert.strictEqual((src.match(/deadline: now \+/g) || []).length, 0, 'every deadline comes from exitBy');
+  });
+
+  await check('T2 no code hides in a comment: no line of the app ends a // comment with a property or a call that was meant to run', () => {
+    // The six-minute deadline was lost to exactly this: "target, // a note deadline: now + 6 * 60," on one line.
+    const files = ['worker/src/brain.js', 'worker/src/index.js', 'assets/core.js', 'assets/app.js', 'sw.js', 'lib/sports.js', 'lib/ufc.js', 'lib/detail.js', 'lib/scan.js', 'lib/model.js', 'lib/kalshi.js', 'api/match.js', 'api/sports.js']; const bad = [];
+    const comment = (line) => { let q = null; for (let i = 0; i < line.length; i++) { const c = line[i]; if (q) { if (c === '\\') i++; else if (c === q) q = null; continue; } if (c === '\'' || c === '"' || c === '`') { q = c; continue; }
+      if (c === '/' && line[i + 1] === '/' && line[i - 1] !== ':' ) return line.slice(i + 2); } return null; };
+    for (const f of files) { if (!fs.existsSync(path.join(root, f))) continue; fs.readFileSync(path.join(root, f), 'utf8').split('\n').forEach((line, n) => { const c = comment(line); if (c === null || line.trim().indexOf('//') === 0) return;
+      if (/\b[a-z_][A-Za-z0-9_]*: (now\b|exitBy\(|null\b|true\b|false\b|[0-9]|[a-z_][A-Za-z0-9_.]*\()[^.]*[,;({]\s*$/.test(c) || /\)\s*;\s*[a-z_][A-Za-z0-9_.]*\(.*\)\s*;?\s*$/.test(c)) bad.push(f + ':' + (n + 1)); }); }
+    assert.deepStrictEqual(bad, [], 'a trailing comment that ends in live-looking code: ' + bad.join(', '));
+    assert.ok(/target, \/\/ [^\n]*deadline: now \+ 6 \* 60,\s*$/m.test('      target, // this market, its own score first deadline: now + 6 * 60,') && /\b[a-z_][A-Za-z0-9_]*: (now\b|exitBy\(|null\b|true\b|false\b|[0-9]|[a-z_][A-Za-z0-9_.]*\()[^.]*[,;({]\s*$/.test(comment('      target, // this market, its own score first deadline: now + 6 * 60,')), 'the rule catches the line that caused it');
+  });
+
+  await check('T3 entries and exits: a crossed quote opens nothing and tells nobody, and a timed exit on a bid of unknown depth is not booked (+14.3¢ only with size behind it)', async () => {
+    if (!sqlite) return; const EV = 'KXNFLGAME-26DEC27KCDEN'; const DEN = EV + '-DEN'; const phone = 'https://web.push.apple.com/QCross';
+    for (const crossed of [false, true]) {
+      const S = await logger('t3x' + crossed, { env: { EVERY: '1' } });
+      try {
+        await S.run(); await S.post('/subscribe', { endpoint: phone }); const start = S.now() + 100;
+        S.app['/api/sports'] = NFL(S, { state: 'upcoming', den: 0.44, kc: 0.54, start, denSize: 50, kcSize: 50 }); await S.run(); S.app['/api/sports'] = NFL(S, { state: 'upcoming', den: 0.44, kc: 0.54, start, denSize: 50, kcSize: 50 }); await S.run();
+        S.app['/api/sports'] = NFL(S, { den: 0.6, kc: 0.39, sDEN: 10, sKC: 7, denSize: 50, kcSize: 50, start }); await S.run();
+        const f = NFL(S, { den: crossed ? 0.68 : 0.63, kc: 0.35, sDEN: 10, sKC: 7, denSize: 50, kcSize: 50, start }); f.games[0].aa = 0.64; S.app['/api/sports'] = f; const n = await S.run();
+        const rows = S.db.prepare("SELECT * FROM signals WHERE setup = 'nfl_dog_lead'").all();
+        if (crossed) { assert.strictEqual(rows.length, 0, 'a 68¢ bid over a 64¢ ask is not a market to enter'); assert.strictEqual(S.pushes.length, 0, 'and no phone is told'); assert.deepStrictEqual(n.signals.refused, { 'crossed quote': 1 }, 'the run says what it turned away'); }
+        else { assert.strictEqual(rows.length, 1); assert.strictEqual(rows[0].entry, 0.64); assert.strictEqual(S.pushes.length, 1, 'the same crossing with a real book does open and notify'); assert.strictEqual(n.signals.refused, undefined); }
+      } finally { S.done(); }
+    }
+    for (const kind of ['unknown', 'zero', 'two']) {
+      const S = await logger('t3d' + kind, { env: { EVERY: '1' } });
+      try {
+        await S.run(); S.app['/api/sports'] = { t: S.now(), games: [], inj: [], teams: [], feeds: {} }; const due = S.now();
+        hold(S, 'e', DEN, { entry: 0.64, target: null, deadline: due, age: 900, setup: 'nfl_flow', lg: 'nfl' }); const q = S.q(0.81, 0.82, kind === 'zero' ? 0 : 2); if (kind === 'unknown') delete q.yes_bid_size_fp; S.kalshi[DEN] = q;
+        for (let k = 0; k < 3; k++) { S.app['/api/sports'].t = S.now(); await S.run(); }
+        const r = sig(S, 'e');
+        if (kind === 'two') { assert.strictEqual(r.status, 'deadline'); assert.strictEqual(r.exit, 0.81); assert.strictEqual(r.net, 14.3); assert.strictEqual(r.m15, 0.81); }
+        else { assert.strictEqual(r.status, 'missed', kind); assert.strictEqual(r.exit, null); assert.strictEqual(r.net, null); assert.strictEqual(r.m15, null, 'not a sample either'); assert.ok(new RegExp('exit:' + (kind === 'zero' ? 'empty' : 'nosize')).test(r.miss), r.miss); assert.strictEqual(r.last, kind === 'unknown' ? 0.81 : null, 'an unknown-depth bid is still shown as the last mark'); }
+      } finally { S.done(); }
+    }
+  });
+
+  await check('T4 Polymarket: the cached answer is matched to the teams on every read, so a flipped display order cannot hand Denver the other team\'s bid (18¢ stays 18¢)', async () => {
+    const Sp = require(path.join(root, 'lib', 'sports.js')); const realFetch = global.fetch; let asks = 0;
+    global.fetch = async (u) => { u = String(u); if (u.indexOf('gamma-api.polymarket.com') >= 0) { asks++; return { ok: true, status: 200, json: async () => [{ title: 'Chiefs vs. Broncos', markets: [{ sportsMarketType: 'moneyline', outcomes: '["Chiefs","Broncos"]', outcomePrices: '["0.81","0.19"]', bestBid: 0.81, bestAsk: 0.82, conditionId: '0xpm', volume: '1000' }] }] }; } return { ok: true, status: 200, json: async () => ({}) }; };
+    try {
+      const L = Sp.LEAGUES.nfl; const den = { code: 'DEN', name: 'Broncos', full: 'Denver Broncos' }; const kc = { code: 'KC', name: 'Chiefs', full: 'Kansas City Chiefs' }; const ev = 'KXNFLGAME-26DEC27T4CACHE';
+      const one = await Sp.polyGame(L, { event: ev, day: '20261227', a: den, b: kc }); assert.deepStrictEqual(one.bid, [0.18, 0.81], 'Denver first: Denver sells at 18¢'); assert.deepStrictEqual(one.price, [0.19, 0.81]); assert.ok(one.at > 0, 'and it says when Polymarket answered');
+      const two = await Sp.polyGame(L, { event: ev, day: '20261227', a: kc, b: den }); assert.strictEqual(asks, 1, 'the second read is served from the cache'); assert.deepStrictEqual(two.bid, [0.81, 0.18], 'Kansas City first now: Denver is still the 18¢ side'); assert.deepStrictEqual(two.names, ['Chiefs', 'Broncos']); assert.strictEqual(two.at, one.at, 'the time is Polymarket\'s, not this read\'s');
+      const odd = await Sp.polyGame(L, { event: ev, day: '20261227', a: { code: 'NE', name: 'Patriots', full: 'New England Patriots' }, b: den }); assert.strictEqual(odd.bid, null, 'a team the answer does not name gets no price'); assert.strictEqual(odd.matched, false);
+      // the page keeps that time, and the Positions tab judges freshness by it
+      assert.ok(/var pat = pm && has\(pm\.at\) && isFinite\(Number\(pm\.at\)\) \? Math\.min\(at, Number\(pm\.at\)\) : at;/.test(jsApp) && /Q\.pm\[ev\] = \{ bid: pm && pm\.bid \? pm\.bid : null, a: ta, b: tb, t: pat \};/.test(jsApp), 'a held Polymarket quote is stamped with its own time');
+      assert.ok(!/Q\.pm\[ev\] = \{[^}]*t: Date\.now\(\) \}/.test(jsApp), 'never with the time it happened to arrive');
+    } finally { global.fetch = realFetch; }
+  });
+
+  await check('T5 one pre-game input: the server reads it from Kalshi\'s own history by one rule, and the logger stores the figure it is sent (65/67 then 76/84 is 80¢ for both, never 66¢ for one)', async () => {
+    const Sp = require(path.join(root, 'lib', 'sports.js')); const realFetch = global.fetch; const realNow = Date.now; let candles = []; let asked = 0; let clock = 0; Date.now = () => clock;
+    global.fetch = async (u) => { u = String(u); if (u.indexOf('/candlesticks') >= 0) { asked++; return { ok: true, status: 200, json: async () => ({ candlesticks: candles }) }; } return { ok: true, status: 200, json: async () => ({}) }; };
+    const c = (t, bid, ask) => ({ end_period_ts: t, yes_bid: { close_dollars: String(bid) }, yes_ask: { close_dollars: String(ask) } }); const L = Sp.LEAGUES.nba; let n = 0; const game = (start) => ({ start, a: { ticker: 'KXNBAGAME-26DEC28T5-' + (++n) } });
+    try {
+      const start = 1798480800; clock = (start + 60) * 1000;
+      candles = [c(start - 180, 0.65, 0.67), c(start - 120, 0.76, 0.84)]; assert.deepStrictEqual(await Sp.pregameQuote(L, game(start)), { p: 0.8, t: start - 120 }, 'an 8¢ spread is a quote by the shared rule (10¢ is the limit)');
+      candles = [c(start - 180, 0.65, 0.67), c(start - 120, 0.79, 0.81), c(start - 60, 0.65, 0.67)]; assert.deepStrictEqual(await Sp.pregameQuote(L, game(start)), { p: 0.66, t: start - 60 }, 'the newest minute before the start is the one used');
+      candles = [c(start - 120, 0.79, 0.81), c(start + 60, 0.39, 0.41)]; assert.deepStrictEqual(await Sp.pregameQuote(L, game(start)), { p: 0.8, t: start - 120 }, 'a minute that ends after the start is not pre-game');
+      candles = [c(start - 120, 0.6, 0.75)]; assert.deepStrictEqual(await Sp.pregameQuote(L, game(start)), { p: null, t: null }, '15¢ wide is not a price: none, and it says none');
+      const before = asked; clock = (start + 10) * 1000; assert.strictEqual(await Sp.pregameQuote(L, game(start)), undefined, 'ten seconds in, the last pre-game minute is not final yet'); assert.strictEqual(asked, before, 'so nothing is asked or remembered');
+      assert.strictEqual(await Sp.pregameQuote(L, { start: null, a: { ticker: 'X' } }), undefined);
+      const src = fs.readFileSync(path.join(root, 'lib', 'sports.js'), 'utf8'); assert.ok(/const pq = live \? await pregameQuote\(L, g\) : undefined;/.test(src) && /const pq = await pregameQuote\(LEAGUES\[r\.lg\], \{ start: r\.start, a: \{ ticker: r\.at \} \}\); r\.pv = 1; if \(pq\) \{ r\.pa = pq\.p; r\.pt = pq\.t; \}/.test(src), 'the game page and the logger\'s feed call the same function');
+    } finally { global.fetch = realFetch; Date.now = realNow; }
+    if (!sqlite) return; const S = await logger('t5pre', { env: { EVERY: '1' } }); const EV = 'KXNBAGAME-26DEC28BOSNYK'; const BOS = EV + '-BOS'; const t0 = S.now() + 30;
+    const g = (state, o) => ({ t: S.now(), games: [Object.assign({ lg: 'nba', event: EV, start: t0, state, a: 'BOS', b: 'NYK', an: 'Celtics', bn: 'Knicks', at: BOS, bt: EV + '-NYK', ab: 0.79, aa: 0.81, bb: 0.19, ba: 0.21, az: 100, bz: 100, sa: state === 'live' ? 0 : null, sb: state === 'live' ? 6 : null, period: state === 'live' ? 1 : null, clock: state === 'live' ? 660 : null, book: null }, o)], inj: [], teams: [], feeds: {} });
+    try {
+      S.app['/api/sports'] = g('upcoming'); await S.run();                                         // the logger's own row before the tip says 80¢
+      S.app['/api/sports'] = g('live', { ab: 0.55, aa: 0.56, bb: 0.44, ba: 0.45, pv: 1 }); await S.run(); // the app could not read the history this minute
+      assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM pregame').get().n, 0, 'nothing is stored on a guess'); assert.strictEqual(S.db.prepare("SELECT COUNT(*) n FROM signals").get().n, 0, 'and nothing is opened without it');
+      S.app['/api/sports'] = g('live', { ab: 0.55, aa: 0.56, bb: 0.44, ba: 0.45, pv: 1, pa: 0.66, pt: t0 - 60 }); await S.run();
+      const row = S.db.prepare('SELECT * FROM pregame').get(); assert.deepStrictEqual([row.ticker, row.p, row.t], [BOS, 0.66, t0 - 60], 'the app\'s figure is the one stored, not the 80¢ this logger saw');
+      assert.strictEqual(S.db.prepare("SELECT COUNT(*) n FROM signals WHERE setup = 'nba_recovery'").get().n, 0, 'and from 66¢ this is not a Boston trade (the page says Knicks too)');
+      S.app['/api/sports'] = g('live', { ab: 0.55, aa: 0.56, bb: 0.44, ba: 0.45, pv: 1, pa: 0.8, pt: t0 - 120 }); await S.run(); assert.strictEqual(S.db.prepare('SELECT p FROM pregame').get().p, 0.66, 'once stored it is not replaced');
+    } finally { S.done(); }
+    const S2 = await logger('t5none', { env: { EVERY: '1' } });
+    try { S2.app['/api/sports'] = Object.assign(g('upcoming'), { t: S2.now() }); S2.app['/api/sports'].games[0].start = S2.now() + 30; await S2.run();
+      const f = g('live', { pv: 1, pa: null, pt: null }); f.t = S2.now(); f.games[0].start = S2.now() - 30; S2.app['/api/sports'] = f; await S2.run();
+      assert.strictEqual(S2.db.prepare('SELECT p FROM pregame').get().p, null, '"no quote qualified" is stored as none, and the logger\'s own rows are not used instead');
+    } finally { S2.done(); }
+  });
+
+  await check('T6 delivery: an alert stays open until the phone confirms it; the phone is woken once more after ten minutes, not every other minute, and closed at thirty', async () => {
+    if (!sqlite) return; const S = await logger('t6wake', { env: { EVERY: '1' } }); const phone = 'https://web.push.apple.com/QWake'; const TK = 'KXNBAGAME-26DEC28NYKIND-NYK';
+    try {
+      await S.run(); await S.post('/subscribe', { endpoint: phone }); await S.post('/rules', { endpoint: phone, id: 'r1', ticker: TK, title: 'Knicks reach 80¢', op: 'bid>=', price: 0.8 }); S.kalshi[TK] = S.q(0.81, 0.83);
+      await S.run(); assert.strictEqual(S.pushes.length, 1); const st = await S.get('/status'); assert.strictEqual(st.queue.unconfirmed, 1, 'the status says one alert is out and unconfirmed'); assert.strictEqual(st.queue.waiting, 1);
+      for (let k = 0; k < 9; k++) await S.run(); assert.strictEqual(S.pushes.length, 1, 'nine quiet minutes: no second buzz');
+      await S.run(); assert.strictEqual(S.pushes.length, 2, 'ten minutes on with no word from the phone: one more wake-up');
+      for (let k = 0; k < 25; k++) await S.run(); assert.strictEqual(S.pushes.length, 2, 'and that is the last');
+      const j = S.db.prepare("SELECT * FROM jobs WHERE note IS NOT NULL").get(); assert.strictEqual(j.done, -3, 'closed as never confirmed'); assert.strictEqual(j.got, null); assert.strictEqual(j.wakes, 2);
+      assert.strictEqual((await S.get('/status')).queue.waiting, 0);
+    } finally { S.done(); }
+  });
+
+  await check('T6 delivery: the service worker retries a failed fetch inside the wake-up, shows an alert once across overlapping wake-ups, and repeats a lost acknowledgement instead of the alert', async () => {
+    if (!sqlite) return; const vm = require('node:vm'); const swSrc = fs.readFileSync(path.join(root, 'sw.js'), 'utf8');
+    const phoneOf = (S, ep, opt) => { const o = opt || {}; const events = {}; const shown = []; const acks = [];
+      const self = { addEventListener: (t, fn) => { events[t] = fn; }, registration: { pushManager: { getSubscription: async () => ({ endpoint: ep }) }, showNotification: async (title, x) => { shown.push({ title, tag: x.tag }); } } };
+      const net = async (url, req) => { const route = new URL(url).pathname; const body = JSON.parse(req.body); if (route === '/latest' && o.dropLatest) { o.dropLatest--; throw new Error('offline'); } if (route === '/ack') { if (o.dropAck) { o.dropAck--; throw new Error('offline'); } acks.push(body.ids); }
+        const out = await S.post(route, body); return { json: async () => out.body, status: out.status }; };
+      vm.runInNewContext(swSrc, { self, Date, fetch: net }); return { shown, acks, wake: () => new Promise((res) => events.push({ waitUntil: res })) }; };
+    const TK = (i) => 'KXNBAGAME-26DEC28W' + i + '-AAA'; const arm = async (S, ep, n) => { await S.run(); await S.post('/subscribe', { endpoint: ep }); for (let i = 1; i <= n; i++) { await S.post('/rules', { endpoint: ep, id: 'a' + i, ticker: TK(i), title: 'Alert ' + i, op: 'bid>=', price: 0.8 }); S.kalshi[TK(i)] = S.q(0.81, 0.83); } await S.run(); };
+    let S = await logger('t6sw1', { env: { EVERY: '1' } }); let ep = 'https://web.push.apple.com/QSw1';
+    try { await arm(S, ep, 1); const p = phoneOf(S, ep, { dropLatest: 1 }); await p.wake();
+      assert.deepStrictEqual(p.shown.map((x) => x.title), ['Alert 1'], 'the first fetch failed, the second did not: the alert is shown in the same wake-up, not "Nothing new"'); assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE got IS NOT NULL').get().n, 1);
+      for (let k = 0; k < 12; k++) await S.run(); assert.strictEqual(S.pushes.length, 1, 'confirmed, so no second wake-up');
+    } finally { S.done(); }
+    S = await logger('t6sw2', { env: { EVERY: '1' } }); ep = 'https://web.push.apple.com/QSw2';
+    try { await arm(S, ep, 1); const p = phoneOf(S, ep); await Promise.all([p.wake(), p.wake()]);
+      assert.strictEqual(p.shown.filter((x) => x.title === 'Alert 1').length, 1, 'two wake-ups at once: one notification for the alert'); assert.strictEqual(p.shown.length, 2, 'and the other wake-up shows the quiet replace-in-place line'); assert.strictEqual(p.shown.filter((x) => x.tag === 'plain').length, 1);
+    } finally { S.done(); }
+    S = await logger('t6sw3', { env: { EVERY: '1' } }); ep = 'https://web.push.apple.com/QSw3';
+    try { await arm(S, ep, 1); const p = phoneOf(S, ep, { dropAck: 1 }); await p.wake(); assert.strictEqual(p.shown.length, 1); assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE got IS NOT NULL').get().n, 0, 'shown, but the logger was not told');
+      for (let k = 0; k < 10; k++) await S.run(); assert.strictEqual(S.pushes.length, 2, 'so it wakes the phone once more'); await p.wake();
+      assert.strictEqual(p.shown.filter((x) => x.title === 'Alert 1').length, 1, 'the alert is not shown a second time'); assert.strictEqual(p.acks.length, 1, 'the acknowledgement is what is repeated'); assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE got IS NOT NULL AND done > 0').get().n, 1);
+    } finally { S.done(); }
+    // all three fetches fail: the phone says so plainly instead of "Nothing new"
+    S = await logger('t6sw4', { env: { EVERY: '1' } }); ep = 'https://web.push.apple.com/QSw4';
+    try { await arm(S, ep, 1); const p = phoneOf(S, ep, { dropLatest: 3 }); await p.wake(); assert.strictEqual(p.shown.length, 1); assert.strictEqual(p.shown[0].tag, 'plain'); assert.ok(/Could not load the alert/.test(swSrc));
+      for (let k = 0; k < 10; k++) await S.run(); await p.wake(); assert.ok(p.shown.some((x) => x.title === 'Alert 1'), 'and the wake-up ten minutes later delivers it');
+    } finally { S.done(); }
+  });
+
+  await check('T6 delivery: a phone on the old service worker is handed the three alerts it will show and no more; the fourth waits for its next wake-up', async () => {
+    if (!sqlite) return; const S = await logger('t6old', { env: { EVERY: '1' } }); const phone = 'https://web.push.apple.com/QOldSw'; const tk = (i) => 'KXNBAGAME-26DEC28L' + i + '-AAA';
+    try {
+      await S.run(); await S.post('/subscribe', { endpoint: phone }); for (let i = 1; i <= 4; i++) { await S.post('/rules', { endpoint: phone, id: 'o' + i, ticker: tk(i), title: 'Alert ' + i, op: 'bid>=', price: 0.8 }); S.kalshi[tk(i)] = S.q(0.81, 0.83); }
+      await S.run(); const first = (await S.post('/latest', { endpoint: phone })).body; const oldShows = first.notes.length ? first.notes.filter((n) => first.notes[0].t - n.t < 90).slice(0, 3) : [];
+      assert.strictEqual(first.notes.length, 3, 'three, which is all the old worker shows'); assert.strictEqual(oldShows.length, 3); assert.strictEqual(first.waiting, 1);
+      assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE got IS NOT NULL').get().n, 3, 'counted as shown: exactly the three');
+      const before = S.pushes.length; await S.run(); assert.strictEqual(S.pushes.length, before + 1, 'the phone is woken again for the one left'); const second = (await S.post('/latest', { endpoint: phone })).body;
+      assert.strictEqual(second.notes.filter((n) => n.mine).length, 1); assert.strictEqual(first.notes.some((n) => n.id === second.notes[0].id), false, 'and it is the fourth, not a repeat'); assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE note IS NOT NULL AND got IS NULL').get().n, 0);
+    } finally { S.done(); }
+  });
+
+  await check('T7 cancellation: removing, pausing or editing an alert cancels what is queued for it, and editing one of thirty open alerts is not a thirty-first', async () => {
+    if (!sqlite) return; const S = await logger('t7cancel', { env: { EVERY: '1' } }); const phone = 'https://web.push.apple.com/QCancel'; const tk = (i) => 'KXNBAGAME-26DEC28C' + i + '-AAA'; const own = async () => (await S.post('/latest', { endpoint: phone, v: 2 })).body.notes.filter((n) => n.mine);
+    try {
+      await S.run(); await S.post('/subscribe', { endpoint: phone });
+      // deleted while its alert waits on a retry
+      await S.post('/rules', { endpoint: phone, id: 'd1', ticker: tk(1), title: 'Deleted in backoff', op: 'bid>=', price: 0.8 }); S.kalshi[tk(1)] = S.q(0.81, 0.83); S.pushStatus = 503; await S.run(); assert.strictEqual(S.pushes.length, 1);
+      assert.strictEqual((await S.post('/rules/delete', { endpoint: phone, id: 'd1' })).status, 200); S.pushStatus = 201; for (let k = 0; k < 12; k++) await S.run();
+      assert.strictEqual(S.pushes.length, 1, 'no retry for an alert whose rule is gone'); assert.strictEqual((await own()).length, 0, 'and it is not listed for the phone'); assert.strictEqual(S.db.prepare("SELECT done FROM jobs WHERE note IS NOT NULL").get().done, -1);
+      // edited after the wake-up was accepted and before the phone fetched it
+      await S.post('/rules', { endpoint: phone, id: 'e1', ticker: tk(2), title: 'Edited after the wake-up', op: 'bid>=', price: 0.8 }); S.kalshi[tk(2)] = S.q(0.81, 0.83); await S.run(); const sent = S.pushes.length; assert.strictEqual(sent, 2);
+      await S.post('/rules', { endpoint: phone, id: 'e1', ticker: tk(2), title: 'Edited after the wake-up', op: 'bid>=', price: 0.95 }); assert.strictEqual((await own()).length, 0, 'the alert for 80¢ is not shown once the rule says 95¢');
+      for (let k = 0; k < 12; k++) await S.run(); assert.strictEqual(S.pushes.length, sent, 'and it is not woken for again'); assert.strictEqual(S.db.prepare("SELECT fired FROM rules WHERE id LIKE '%:e1'").get().fired, null, 'the edited rule is armed at its new level');
+      // an id that only shares a prefix is left alone
+      await S.post('/rules', { endpoint: phone, id: 'p1', ticker: tk(3), title: 'Keep', op: 'bid>=', price: 0.8 }); await S.post('/rules', { endpoint: phone, id: 'p', ticker: tk(4), title: 'Drop', op: 'bid>=', price: 0.8 }); S.kalshi[tk(3)] = S.q(0.81, 0.83); S.kalshi[tk(4)] = S.q(0.81, 0.83); await S.run();
+      await S.post('/rules/delete', { endpoint: phone, id: 'p' }); const left = await own(); assert.deepStrictEqual(left.map((n) => n.title), ['Keep'], 'deleting "p" does not cancel the alert of "p1"');
+    } finally { S.done(); }
+    const S2 = await logger('t7cap', { env: { EVERY: '1' } });
+    try { await S2.run(); await S2.post('/subscribe', { endpoint: phone }); for (let i = 1; i <= 30; i++) assert.strictEqual((await S2.post('/rules', { endpoint: phone, id: 'c' + i, ticker: tk(i), title: 'A' + i, op: 'bid>=', price: 0.8 })).status, 200);
+      assert.strictEqual((await S2.post('/rules', { endpoint: phone, id: 'c1', ticker: tk(1), title: 'A1', op: 'bid>=', price: 0.9 })).status, 200, 'an edit at the limit is accepted'); assert.strictEqual(S2.db.prepare("SELECT price FROM rules WHERE id LIKE '%:c1'").get().price, 0.9);
+      assert.strictEqual((await S2.post('/rules', { endpoint: phone, id: 'c31', ticker: tk(31), title: 'A31', op: 'bid>=', price: 0.8 })).status, 429, 'a thirty-first is still refused'); assert.strictEqual(S2.db.prepare('SELECT COUNT(*) n FROM rules').get().n, 30);
+    } finally { S2.done(); }
+  });
+
+  await check('T7 the page: changes to one alert reach the logger in order (a pause tapped during a save wins), a new sign-up is sent this phone\'s alerts, and nothing paused or deleted during a price check fires', async () => {
+    const mk = (opts) => { const o = opts || {}; const calls = []; let gate = null; const R = o.rules || [{ id: 'r1', event: 'E', ticker: 'E-A', side: 'a', name: 'A', title: 'A v B', op: 'bid>=', price: 0.8, created: 1, fired: null, remote: true }]; const server = o.server || null; let drawn = 0;
+      const lg = (p, body) => { calls.push(p + (body.id ? ':' + body.id : '') + (body.price ? '@' + body.price : '')); if (p === '/rules/list') return Promise.resolve({ rules: server || [] }); return p === '/rules' && gate ? gate.p.then(() => ({ ok: true })) : Promise.resolve({ ok: true }); };
+      const api = new Function('R', 'withSub', 'lg', 'keep', 'ruleText', 'location', 'renderRules', 'nowS', cut('  var syncing = {};', '  function addRuleRaw(o) {') + cut('  function pullRules() {', '  function renderRules() {') + '\n return { syncRule: syncRule, pullRules: pullRules, syncing: syncing };')(R, (fn) => fn(o.noSub ? null : { endpoint: 'ep' }), lg, () => {}, () => 'text', { hash: '' }, () => { drawn++; }, () => 99);
+      return Object.assign(api, { R, calls, hold: () => { let open; gate = { p: new Promise((r) => { open = r; }) }; return () => { const g = gate; gate = null; open(); return g.p; }; } }); };
+    // save in flight, then Pause
+    let a = mk(); let release = a.hold(); a.R[0].price = 0.85; a.R[0].remote = false; a.syncRule('r1'); await settle(); assert.deepStrictEqual(a.calls, ['/rules:r1@0.85'], 'the save is on its way');
+    a.R[0].paused = true; a.syncRule('r1'); await settle(); assert.deepStrictEqual(a.calls, ['/rules:r1@0.85'], 'the pause waits its turn'); await release(); await settle();
+    assert.deepStrictEqual(a.calls, ['/rules:r1@0.85', '/rules/delete:r1'], 'and goes after the save, so the logger ends with no armed rule'); assert.strictEqual(a.R[0].remote, false, 'never shown as pushed');
+    // save in flight, then Delete
+    a = mk(); release = a.hold(); a.syncRule('r1'); await settle(); a.R.splice(0, 1); a.syncRule('r1'); await release(); await settle(); assert.deepStrictEqual(a.calls, ['/rules:r1@0.8', '/rules/delete:r1']);
+    // edited again while the first edit was on its way: only the newest is marked as pushed
+    a = mk(); release = a.hold(); a.R[0].price = 0.85; a.R[0].remote = false; a.syncRule('r1'); await settle(); a.R[0].price = 0.9; a.syncRule('r1'); await release(); await settle(); assert.deepStrictEqual(a.calls, ['/rules:r1@0.85', '/rules:r1@0.9']); assert.strictEqual(a.R[0].remote, true);
+    // no push address: nothing is sent, and nothing claims to be pushed
+    a = mk({ noSub: true }); a.syncRule('r1'); await settle(); assert.deepStrictEqual(a.calls, []); assert.strictEqual(a.R[0].remote, false);
+    // a new sign-up: the logger has none of this phone's alerts, whatever the phone remembers
+    a = mk({ server: [] }); a.pullRules(); await settle(); assert.deepStrictEqual(a.calls, ['/rules/list', '/rules:r1@0.8'], 'an alert marked as pushed but missing there is sent again'); assert.strictEqual(a.R[0].remote, true);
+    // armed there at an old level, paused here, and one the phone no longer has
+    a = mk({ rules: [{ id: 'r1', event: 'E', ticker: 'E-A', name: 'A', title: 't', op: 'bid>=', price: 0.9, fired: null, remote: true }, { id: 'r2', event: 'E', ticker: 'E-A', name: 'A', title: 't', op: 'bid<=', price: 0.4, fired: null, paused: true, remote: false }, { id: 'r3', event: 'E', ticker: 'E-A', name: 'A', title: 't', op: 'ask<=', price: 0.3, fired: null, remote: false }],
+      server: [{ id: 'r1', ticker: 'E-A', op: 'bid>=', price: 0.8, fired: null }, { id: 'r2', ticker: 'E-A', op: 'bid<=', price: 0.4, fired: null }, { id: 'r3', ticker: 'E-A', op: 'ask<=', price: 0.3, fired: null }, { id: 'gone', ticker: 'E-A', op: 'bid>=', price: 0.7, fired: null }] });
+    a.pullRules(); await settle(); assert.deepStrictEqual(a.calls.slice().sort(), ['/rules/delete:gone', '/rules/delete:r2', '/rules/list', '/rules:r1@0.9'].sort(), 'each difference is put right, and the one that matches is left alone'); assert.strictEqual(a.R[2].remote, true);
+    // the in-app price check reads the alerts again when the prices arrive
+    const run = (act) => { const R = [{ id: 'r1', event: 'E', ticker: 'E-A', side: 'a', name: 'A', title: 'A v B', op: 'bid>=', price: 0.8, fired: null }]; let open; const said = []; const st = { R };
+      const fn = new Function('st', 'quotes', 'document', 'freshQ', 'sideNow', 'ruleHit', 'nowS', 'keep', 'badge', 'al', 'beep', 'say', 'ruleText', 'location', 'renderRules', 'var mine = 0; var R = st.R; var openRules = function (ev) { return st.R.filter(function (r) { return !r.fired && !r.paused; }); };' + cut('  function checkRules() {', '  // The logger may have fired an alert while the app was closed').replace(/\bR\b(?=[,)])/g, 'st.R') + '\n return checkRules;')(st, () => new Promise((r) => { open = r; }), { hidden: false }, () => true, () => 'a', () => true, () => 77, () => {}, () => {}, {}, () => {}, (t) => said.push(t), () => 'A reaches 80¢', { hash: '' }, () => {});
+      fn(); act(st); open({ E: { a: { bid: 0.81 } } }); return settle().then(() => ({ said, R: st.R })); };
+    let r = await run(() => {}); assert.deepStrictEqual(r.said, ['A reaches 80¢'], 'left alone, it fires'); assert.strictEqual(r.R[0].fired, 77);
+    r = await run((st) => { st.R[0].paused = true; }); assert.deepStrictEqual(r.said, [], 'paused while the prices were loading: no banner'); assert.strictEqual(r.R[0].fired, null);
+    r = await run((st) => { st.R = []; }); assert.deepStrictEqual(r.said, [], 'deleted while the prices were loading: no banner');
+    assert.ok(/R\.forEach\(function \(r\) \{ r\.remote = false; \}\); keep\('ce-rules', R\); pullRules\(\); loadLogger\(\);/.test(jsApp) && /pu\.msg = 'Alerts are off for this phone\.'; R\.forEach\(function \(r\) \{ r\.remote = false; \}\);/.test(jsApp), 'turning phone alerts on or off resets what counts as pushed, and on sends the list');
+  });
+
+  await check('T8 fairness: 120 markets that keep failing do not starve the 121st alert, and nine held matchups all get their page read within two refreshes', async () => {
+    const held = (open) => new Function('venueOf', cut('  var heldTurn = 0;', '  function posTick() {') + '\n return pmHeld;')((x) => x.venue || 'kalshi');
+    let f = held(); const nine = Array.from({ length: 8 }, (x, i) => ({ event: 'K' + i, venue: 'kalshi' })).concat([{ event: 'PM', venue: 'polymarket' }]);
+    const t1 = f(nine); const t2 = f(nine); assert.strictEqual(t1.length, 8); assert.strictEqual(t1[0], 'PM', 'a Polymarket holding has no other source for its price, so it goes first every time'); assert.strictEqual(t2[0], 'PM'); assert.strictEqual(new Set(t1.concat(t2)).size, 9, 'and the eight others take turns for the seven places left');
+    f = held(); const many = Array.from({ length: 20 }, (x, i) => ({ event: 'K' + i })); const seen = new Set(); for (let k = 0; k < 3; k++) f(many).forEach((e) => seen.add(e)); assert.strictEqual(seen.size, 20, 'twenty holdings are all read within three refreshes');
+    f = held(); assert.deepStrictEqual(f([{ event: 'A' }, { event: 'A' }, { event: 'B', venue: 'polymarket' }]), ['B', 'A'], 'one read per matchup');
+    if (!sqlite) return; const S = await logger('t8fair', { env: { EVERY: '1' } }); const tk = (i) => 'KXNBAGAME-26DEC28F' + String(i).padStart(3, '0') + '-AAA';
+    try {
+      await S.run(); for (let n = 0; n < 5; n++) await S.post('/subscribe', { endpoint: 'https://web.push.apple.com/QFair' + n });
+      const ins = S.db.prepare("INSERT INTO rules (id, endpoint, ticker, title, op, price, created) VALUES (?,?,?,'T','bid>=',0.8,?)"); for (let i = 1; i <= 121; i++) { ins.run('t' + String(i).padStart(3, '0'), 'https://web.push.apple.com/QFair' + Math.floor((i - 1) / 30), tk(i), S.now()); S.kalshi[tk(i)] = S.q(i === 121 ? 0.81 : 0.6, 0.83); }
+      S.hooks.kalshiFail = (u) => { const m = /tickers=([^&]+)/.exec(u); return !!m && decodeURIComponent(m[1]).indexOf(tk(121)) < 0; }; // every request that does not include the last market fails
+      let note; for (let k = 0; k < 3; k++) note = await S.run();
+      assert.ok(S.db.prepare("SELECT fired FROM rules WHERE id = 't121'").get().fired > 0, 'the 121st is reached and fires: ' + JSON.stringify(note.rules)); assert.ok(note.rules.error, 'and the run still says Kalshi failed for the others');
+      assert.strictEqual(S.db.prepare("SELECT COUNT(*) n FROM rules WHERE tried IS NULL AND fired IS NULL").get().n, 0, 'every open rule has had its turn');
+    } finally { S.done(); }
+  });
+
+  await check('T9 upgrade: a database error while adding a column is not taken for "already there", and money-flow trades saved under the old ids are not opened again', async () => {
+    if (!sqlite) return; let S = await logger('t9mig', { env: { EVERY: '1' } }); const phone = 'https://web.push.apple.com/QMig';
+    try {
+      let failed = 0; S.hooks.failRun = (sql) => /ALTER TABLE rules ADD COLUMN tried/.test(sql) && failed++ === 0;
+      const first = await S.worker.fetch(new Request('https://logger.test/status'), S.env); assert.strictEqual(first.status, 500, 'the first request fails honestly'); assert.strictEqual(failed, 1);
+      assert.strictEqual((await S.post('/subscribe', { endpoint: phone })).status, 200, 'the next one finishes the upgrade'); assert.strictEqual((await S.post('/rules', { endpoint: phone, id: 'r1', ticker: 'KXNBAGAME-26DEC28NYKIND-NYK', title: 'P', op: 'bid>=', price: 0.8 })).status, 200);
+      assert.ok(S.db.prepare('PRAGMA table_info(rules)').all().some((c) => c.name === 'tried')); await S.run(); // and a start with every column already there is quiet
+      const S3 = await logger('t9again', { env: { EVERY: '1' } }); S3.done(); // (a separate module instance, so its start-up runs from scratch)
+    } finally { S.done(); }
+    const EV = 'KXNFLGAME-26DEC27KCDEN'; const DEN = EV + '-DEN'; const legacy = (S, when) => { const add = S.db.prepare("INSERT INTO signals (id, t, setup, lg, event, side, name, ticker, entry, deadline, status, ctx) VALUES (?,?,?,'nfl',?,'a','Broncos',?,0.6,?,'open',?)"); for (const st of ['nfl_flow', 'nfl_flow_hold']) add.run(st + '|' + EV + '|a|pre', when, st, EV, DEN, st === 'nfl_flow' ? when + 900 : null, JSON.stringify({ phase: 'pre' })); };
+    const flowFeed = (S) => { const f = NFL(S, { state: 'upcoming', den: 0.59, kc: 0.4, denSize: 50, kcSize: 50, f10: [82000, 18000] }); return f; };
+    // saved after this build started: recognised when the same trade comes up again
+    S = await logger('t9ids1', { env: { EVERY: '1' } });
+    try { await S.run(); legacy(S, S.now() - 60); S.kalshi[DEN] = S.q(0.59, 0.6); S.app['/api/sports'] = flowFeed(S); await S.run(); S.app['/api/sports'] = flowFeed(S); await S.run();
+      const rows = S.db.prepare('SELECT id FROM signals WHERE ticker = ? ORDER BY id').all(DEN); assert.strictEqual(rows.length, 2, 'two records for this market and phase, not four: ' + rows.map((r) => r.id).join(', '));
+    } finally { S.done(); }
+    // already there when this build starts: renamed once to the market-keyed form
+    S = await logger('t9ids2', { env: { EVERY: '1' } });
+    try { S.db.exec("CREATE TABLE signals (id TEXT PRIMARY KEY, t INTEGER, setup TEXT, lg TEXT, event TEXT, side TEXT, name TEXT, ticker TEXT, title TEXT, url TEXT, entry REAL, target REAL, deadline INTEGER, model REAL, why TEXT, ctx TEXT, status TEXT, exit REAL, exit_t INTEGER, net REAL, m5 REAL, m15 REAL, hi REAL, lo REAL, last REAL, verified INTEGER)");
+      legacy(S, S.now() - 60); S.kalshi[DEN] = S.q(0.59, 0.6); S.app['/api/sports'] = flowFeed(S); await S.run(); S.app['/api/sports'] = flowFeed(S); await S.run();
+      const ids = S.db.prepare('SELECT id FROM signals WHERE ticker = ? ORDER BY id').all(DEN).map((r) => r.id); assert.deepStrictEqual(ids, ['nfl_flow_hold|' + EV + '|' + DEN + '|pre', 'nfl_flow|' + EV + '|' + DEN + '|pre']); assert.strictEqual(S.db.prepare("SELECT v FROM kv WHERE k = 'mig:flow-ids'").get().v, '1');
+    } finally { S.done(); }
+  });
+
+  await check('T10 flow, conditional: a short page of trades that still carries a cursor is followed (82% becomes 68.3%), and if the pages run out the ten minutes are not claimed', async () => {
+    const U = require(path.join(root, 'lib', 'ufc.js')); const realFetch = global.fetch; const realNow = Date.now; const T0 = 1798477200000; Date.now = () => T0;
+    const T = (side, usd, ago) => ({ count_fp: String(usd * 2), taker_side: side, yes_price_dollars: '0.5', no_price_dollars: '0.5', created_time: new Date(T0 - ago * 1000).toISOString() });
+    const tapes = { A: [[T('yes', 82000, 120)]], B: [[T('yes', 18000, 110)], [T('yes', 20000, 170)]] }; // side B: one trade on its first page, with a cursor to a second
+    global.fetch = async (u) => { u = String(u); const t = /ticker=S\d-([AB])/.exec(u); const c = /cursor=(\d+)/.exec(u); const pages = tapes[t ? t[1] : ''] || [[]]; const i = c ? Number(c[1]) : 0; return { ok: true, status: 200, json: async () => ({ trades: pages[i] || [], cursor: i + 1 < pages.length ? String(i + 1) : '' }) }; };
+    try {
+      const full = await U.flow({ a: { ticker: 'S1-A' }, b: { ticker: 'S1-B' } }, 600, 3); assert.strictEqual(full.complete, true); assert.deepStrictEqual([full.m10.a, full.m10.b], [82000, 38000]); assert.strictEqual(Math.round(full.m10.a / (full.m10.a + full.m10.b) * 1000) / 10, 68.3);
+      assert.strictEqual(B.flowSignals({ lg: 'nfl', event: 'E', state: 'upcoming', an: 'A', bn: 'B', at: 'TA', bt: 'TB', aa: 0.59, ba: 0.43, f10: [full.m10.a, full.m10.b] }, 1000).length, 0);
+      const cutOff = await U.flow({ a: { ticker: 'S2-A' }, b: { ticker: 'S2-B' } }, 600, 1); assert.strictEqual(cutOff.complete, false, 'one page allowed and a cursor left over: not the whole ten minutes'); assert.strictEqual(cutOff.m10, null);
+    } finally { global.fetch = realFetch; Date.now = realNow; }
+  });
+
+  await check('T11 the page: no entry price is filled in from a missing, crossed or stale quote, and a one-tap sale on Kalshi needs depth known to cover the position', () => {
+    assert.ok(/var b = Core\.buyable\(\{ bid: d\[k\]\.bid, ask: d\[k\]\.ask \}\); return b\.ok \? null : b\.why === 'crossed' \? 'the quote is crossed \(bid above ask\)' : 'there is no ask right now';/.test(jsApp), 'the sheet uses the shared rule for a quote that can be bought');
+    assert.ok(/if \(why\) \{ st\.price = null; st\.qty = null; st\.target = null; return; \}/.test(jsApp) && !/: 0\.5; st\.qty = Math\.max\(1, Core\.contractsFor/.test(jsApp), 'and leaves the boxes empty: the 50¢ fallback is gone');
+    assert.ok(/if \(staleD\(d\)\) return 'the prices here are '/.test(jsApp), 'old prices are not filled in either');
+    assert.ok(/if \(!has\(st\.price\) \|\| !has\(st\.qty\) \|\|/.test(jsApp), 'Save does nothing while they are empty');
+    assert.ok(/var whole = has\(bid\) && \(v === 'kalshi' \? has\(sq\.size\) && sq\.size >= x\.qty : true\);/.test(jsApp), 'unknown Kalshi depth does not offer "Mark sold at"');
+    assert.ok(/if \(quoteAt\) x\.exitQuoteAt = Math\.floor\(quoteAt \/ 1000\);/.test(jsApp) && /close\('sold', bid, sq\.at\);/.test(jsApp), 'a one-tap sale records when its price was true');
+    assert.ok(/var hit = inflight\[url\]; if \(hit\) return hit\.p;/.test(jsApp) && /p\.then\(clear, clear\);/.test(jsApp), 'an answer that has arrived is not handed out again as new');
   });
 
   console.log(results.join('\n')); console.log(process.exitCode ? '\nSome review checks failed.' : '\nAll review checks passed.');

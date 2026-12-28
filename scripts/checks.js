@@ -190,7 +190,8 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     assert.deepStrictEqual(B.manage(sig, { bid: 0.5, ask: 0.51, behind: 8 }, now + 60), { last: 0.5, hi: 0.5, lo: 0.5 });
     const hit = B.manage(sig, { bid: 0.57, ask: 0.58, size: 250, behind: 2 }, now + 600); assert.strictEqual(hit.status, 'target');
     assert.strictEqual(B.manage(sig, { bid: 0.57, ask: 0.58, behind: 2 }, now + 600).status, undefined, 'a bid of unknown size never fills the paper sale'); assert.strictEqual(B.manage(sig, { bid: 0.57, ask: 0.58, size: 0, behind: 2 }, now + 600).status, undefined, 'nor one with nothing behind it'); assert.strictEqual(hit.exit, 0.56); assert.strictEqual(hit.net, 9.8); // 12¢ less 1.7¢ to get in and 0.4¢ to get out
-    assert.strictEqual(B.manage(sig, { bid: 0.3, ask: 0.31, behind: 21 }, now + 600).status, 'invalid'); assert.strictEqual(B.manage(sig, { bid: 0.4, ask: 0.41, behind: 9 }, now + 2400).status, 'deadline');
+    assert.strictEqual(B.manage(sig, { bid: 0.3, ask: 0.31, size: 80, behind: 21 }, now + 600).status, 'invalid'); assert.strictEqual(B.manage(sig, { bid: 0.4, ask: 0.41, size: 80, behind: 9 }, now + 2400).status, 'deadline');
+    assert.strictEqual(B.manage(sig, { bid: 0.3, ask: 0.31, behind: 21 }, now + 600).status, undefined, 'a stop is not booked on a bid of unknown size'); assert.strictEqual(B.manage(sig, { bid: 0.4, ask: 0.41, behind: 9 }, now + 2400).status, undefined, 'nor a timed exit');
     // a result is only ever taken from the exchange
     assert.strictEqual(B.manage(Object.assign({}, sig, { target: null, deadline: null }), { bid: 0.98, ask: 0.99, state: 'closing' }, now + 900).status, undefined, 'a 98¢ bid is not a win');
     const won = B.manage(sig, { bid: 0.98, ask: 0.99, result: 'yes' }, now + 900); assert.strictEqual(won.status, 'settled'); assert.strictEqual(won.exit, 1);
@@ -238,7 +239,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     assert.strictEqual(B.flowSignals(Object.assign({}, g, { f10: null }), now).length, 0); assert.strictEqual(B.flowSignals(Object.assign({}, g, { state: 'closing' }), now).length, 0);
     const live = B.flowSignals(Object.assign({}, g, { state: 'live', period: 2, f10: [5000, 30000] }), now); assert.strictEqual(live[0].name, 'Josh Hokit'); assert.strictEqual(live[0].id, 'ufc_flow|KXUFCFIGHT-26NOV14GANHOK|T-HOK|r2'); assert.strictEqual(live[0].entry, 0.34);
     assert.strictEqual(B.flowSignals(Object.assign({}, g, { aa: 0.95, ab: 0.94 }), now).length, 0, 'nothing to learn at 95¢');
-    assert.strictEqual(B.manage(Object.assign({ last: null }, s[0]), { bid: 0.7, ask: 0.71 }, now + 900).status, 'deadline'); assert.deepStrictEqual(Object.keys(B.manage(Object.assign({ last: 0.7, hi: 0.7, lo: 0.7, m5: 0.7, m15: 0.7 }, s[1]), { bid: 0.7, ask: 0.71 }, now + 5000)), [], 'the held version waits for the result');
+    assert.strictEqual(B.manage(Object.assign({ last: null }, s[0]), { bid: 0.7, ask: 0.71, size: 40 }, now + 900).status, 'deadline'); assert.deepStrictEqual(Object.keys(B.manage(Object.assign({ last: 0.7, hi: 0.7, lo: 0.7, m5: 0.7, m15: 0.7 }, s[1]), { bid: 0.7, ask: 0.71 }, now + 5000)), [], 'the held version waits for the result');
   });
   await check('engine: UFC favourites are bought once at the scheduled start, and the record and two-favourite roll add up', async () => {
     const B = await import(path.join(root, 'worker/src/brain.js')); const now = 2000000;
@@ -322,7 +323,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     Date.now = () => clock;
     const run = async (games, alerts, mins) => { feed = { '/api/sports': { games: games || [], inj: [], teams: [], feeds: {} }, '/api/alerts': { alerts: alerts || [] }, '/api/scan': { matches: [] } }; let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += (mins || 1) * 60000; };
     const add = (outcome, cur, last) => ({ id: '0xw|lol-final', grouped: true, whale: 'flipper', w: '0xw', cat: 'Esports', title: 'Final', cond: '0xc0', outcome, other: 'x', added: 60000, paid: cur, stake: 60000, cur, last, lean: 'for', net: { for: 100000, against: 0 } });
-    const nbaG = (sa, sb, aa) => [{ lg: 'nba', event: 'KXNBAGAME-26NOV15SASMEM', state: sa === null ? 'upcoming' : 'live', a: 'SAS', b: 'MEM', an: 'Spurs', bn: 'Grizzlies', at: 'T-SAS', bt: 'T-MEM', ab: aa - 0.01, aa, bb: Math.round((0.99 - aa) * 100) / 100, ba: Math.round((1.01 - aa) * 100) / 100, sa, sb, period: sa === null ? null : 2, clock: 600, book: null }];
+    const nbaG = (sa, sb, aa) => [{ lg: 'nba', event: 'KXNBAGAME-26NOV15SASMEM', state: sa === null ? 'upcoming' : 'live', a: 'SAS', b: 'MEM', an: 'Spurs', bn: 'Grizzlies', at: 'T-SAS', bt: 'T-MEM', ab: aa - 0.01, aa, az: 300, bz: 300, bb: Math.round((0.99 - aa) * 100) / 100, ba: Math.round((1.01 - aa) * 100) / 100, sa, sb, period: sa === null ? null : 2, clock: 600, book: null }];
     try {
       await run(nbaG(null, null, 0.71));                                // start-up minute: nothing is alerted
       await run(nbaG(null, null, 0.71), [add('Gen.G', 0.6, 10)]);       // the whale buys Gen.G at 60¢

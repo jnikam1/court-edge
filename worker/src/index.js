@@ -1,4 +1,4 @@
-import { SETUPS, REPORT, SAMPLE_TOL, gameSignals, tennisSignals, fightSignals, flowSignals, favStats, manage, netCents, summarize, whaleGrades, whaleSplit, cents } from './brain.js';
+import { SETUPS, REPORT, SAMPLE_TOL, gameSignals, tennisSignals, fightSignals, flowSignals, favStats, manage, netCents, summarize, whaleGrades, whaleSplit, cents, exitBy, entryCheck, legacyIds } from './brain.js';
 import core from '../../assets/core.js';
 // Court Edge logger (Cloudflare Worker).
 // Every minute: read the app's own endpoints, store a price and score snapshot for each tennis match
@@ -27,8 +27,10 @@ const SCHEMA = [
   'CREATE INDEX IF NOT EXISTS alerts_t ON alerts (t)',
   // The outbox. A phone alert is written here in the same transaction as the thing that caused it, then sent, and sent
   // again if the push service was briefly unreachable. note is the text for one phone's own alert; NULL means "wake this
-  // phone, the shared notes are waiting". done: when it was delivered, or a negative number when it was given up on.
-  'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, endpoint TEXT, note TEXT, t INTEGER, tries INTEGER DEFAULT 0, next INTEGER, done INTEGER, got INTEGER)',
+  // phone, the shared notes are waiting". done: when it was finished, or a negative number when it was cancelled or given
+  // up on. A phone's own alert is finished when the phone says it displayed it (got), not when the push service took the
+  // wake-up: sent is when a wake-up was first accepted, wakes how many have been.
+  'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, endpoint TEXT, note TEXT, t INTEGER, tries INTEGER DEFAULT 0, next INTEGER, done INTEGER, got INTEGER, sent INTEGER, wakes INTEGER DEFAULT 0)',
   'CREATE INDEX IF NOT EXISTS jobs_done ON jobs (done, next)',
   'CREATE INDEX IF NOT EXISTS jobs_endpoint ON jobs (endpoint, t)',
   // The pre-game price of each game, written once when the game is first seen in play and never changed. ticker says
@@ -43,11 +45,23 @@ const MIGRATIONS = [
   // when each sample was really observed, which samples nobody observed in time, and when the trade was last looked at
   'ALTER TABLE signals ADD COLUMN m5_t INTEGER', 'ALTER TABLE signals ADD COLUMN m15_t INTEGER', 'ALTER TABLE signals ADD COLUMN miss TEXT', 'ALTER TABLE signals ADD COLUMN seen INTEGER',
   'ALTER TABLE rules ADD COLUMN checked INTEGER',
+  // when a rule's market was last asked about, answered or not, so a market that keeps failing does not hold the queue
+  'ALTER TABLE rules ADD COLUMN tried INTEGER',
+  'ALTER TABLE jobs ADD COLUMN sent INTEGER', 'ALTER TABLE jobs ADD COLUMN wakes INTEGER DEFAULT 0',
+];
+// Rows written before a change of format, brought to the new one. Each runs once (kv 'mig:<name>') and is safe to repeat.
+const DATA_FIXES = [
+  // Money-flow trades used to be named for the side of the screen ('a' or 'b'); they are now named for the market.
+  ['flow-ids', ["UPDATE OR IGNORE signals SET id = replace(id, '|a|', '|' || ticker || '|') WHERE ticker IS NOT NULL AND setup IN ('ufc_flow','ufc_flow_hold','nfl_flow','nfl_flow_hold') AND id LIKE '%|a|%'",
+    "UPDATE OR IGNORE signals SET id = replace(id, '|b|', '|' || ticker || '|') WHERE ticker IS NOT NULL AND setup IN ('ufc_flow','ufc_flow_hold','nfl_flow','nfl_flow_hold') AND id LIKE '%|b|%'"]],
 ];
 let ready = false;
 async function ensure(env) {
   if (ready) return; await env.DB.batch(SCHEMA.map((q) => env.DB.prepare(q)));
-  for (const q of MIGRATIONS) { try { await env.DB.prepare(q).run(); } catch (e) { /* already there */ } }
+  // "duplicate column name" is the normal answer for a column that is already there. Anything else (the database was
+  // briefly unavailable, say) is a real failure: it is thrown, nothing is marked ready, and the next request tries again.
+  for (const q of MIGRATIONS) { try { await env.DB.prepare(q).run(); } catch (e) { if (!/duplicate column name/i.test(String(e && e.message))) throw e; } }
+  for (const [name, list] of DATA_FIXES) { if (await kvGet(env, 'mig:' + name)) continue; for (const q of list) await env.DB.prepare(q).run(); await kvSet(env, 'mig:' + name, '1'); }
   ready = true;
 }
 
@@ -122,7 +136,9 @@ export function ruleHit(op, price, q, now) {
 async function checkRules(env, now) {
   const total = ((await env.DB.prepare('SELECT COUNT(*) n FROM rules WHERE fired IS NULL').first()) || {}).n || 0;
   if (!total) return { open: 0, checked: 0, fired: 0, oldest: 0 };
-  const rows = ((await env.DB.prepare('SELECT * FROM rules WHERE fired IS NULL ORDER BY COALESCE(checked, 0), id LIMIT 900').all()).results) || [];
+  // Least recently ASKED ABOUT first (answered or not). Ordering by the last good answer let 120 markets that kept
+  // failing stay at the front for ever, and the 121st was never reached.
+  const rows = ((await env.DB.prepare('SELECT * FROM rules WHERE fired IS NULL ORDER BY COALESCE(tried, checked, 0), id LIMIT 900').all()).results) || [];
   const tickers = []; const want = new Set(); const stmts = []; let checked = 0;
   const live = [];
   for (const r of rows) {
@@ -131,6 +147,7 @@ async function checkRules(env, now) {
     live.push(r);
   }
   const { got, failed } = await kalshiQuotes(tickers, now); const done = []; const groups = stmts.map((x) => [x]);
+  for (let k = 0; k < live.length; k += 90) groups.push([env.DB.prepare('UPDATE rules SET tried = ? WHERE id IN (' + live.slice(k, k + 90).map(() => '?').join(',') + ')').bind(now, ...live.slice(k, k + 90).map((r) => r.id))]);
   for (const r of live) {
     if (failed.has(r.ticker)) continue; // Kalshi did not answer for this market: try again next minute, and do not count it as checked
     done.push(r.id); checked++;
@@ -168,20 +185,32 @@ async function wakeAll(env, now) {
   return subs.length;
 }
 const GIVE_UP = 1800; // a wake-up that cannot be delivered for half an hour is dropped
+const REWAKE = 600;   // an alert the phone has not confirmed ten minutes after its wake-up gets one more wake-up
 // Send what is queued. One push per phone however many alerts are waiting for it, since the push carries no text.
 // A push service that is briefly unreachable is tried again, a little later each time. A phone that is gone is removed.
 async function deliver(env, now) {
   await env.DB.prepare('UPDATE jobs SET done = -1 WHERE done IS NULL AND NOT EXISTS (SELECT 1 FROM subs s WHERE s.endpoint = jobs.endpoint)').run(); // checked again at the moment of sending
-  const rows = ((await env.DB.prepare('SELECT id, endpoint, t, tries FROM jobs WHERE done IS NULL AND next <= ? ORDER BY t LIMIT 200').bind(now).all()).results) || [];
+  // An alert whose wake-up was accepted but which the phone never confirmed is given up on after half an hour.
+  await env.DB.prepare('UPDATE jobs SET done = -3 WHERE done IS NULL AND note IS NOT NULL AND t < ?').bind(now - GIVE_UP).run();
+  const rows = ((await env.DB.prepare('SELECT id, endpoint, t, tries, note IS NOT NULL own, wakes FROM jobs WHERE done IS NULL AND next <= ? ORDER BY t LIMIT 200').bind(now).all()).results) || [];
   if (!rows.length) return null;
   const by = new Map(); for (const r of rows) { if (!by.has(r.endpoint)) by.set(r.endpoint, []); by.get(r.endpoint).push(r); }
-  const keys = await vapid(env); let ok = 0; let retry = 0; const statuses = []; const stmts = [];
+  const keys = await vapid(env); let ok = 0; let retry = 0; let again = 0; const statuses = []; const stmts = [];
   const mark = (ids, sql, ...args) => { for (let k = 0; k < ids.length; k += 90) stmts.push(env.DB.prepare(sql + ' WHERE id IN (' + ids.slice(k, k + 90).map(() => '?').join(',') + ')').bind(...args, ...ids.slice(k, k + 90))); };
   for (const [ep, jobs] of by) {
     let st = 0; try { st = await push(env, ep, keys); } catch (e) { st = -1; }
     statuses.push(st); const ids = jobs.map((j) => j.id);
-    if (st >= 200 && st < 300) { ok++; mark(ids, 'UPDATE jobs SET done = ?', now); }
-    else if (st === 404 || st === 410) { stmts.push(env.DB.prepare('DELETE FROM subs WHERE endpoint = ?').bind(ep)); mark(ids, 'UPDATE jobs SET done = -1'); }
+    if (st >= 200 && st < 300) {
+      ok++;
+      // A plain wake-up is finished once the push service has it. A phone's own alert is not: the push carries no text,
+      // so the alert has only arrived when the phone has fetched it and reported showing it (/ack). The phone itself
+      // retries the fetch within the wake-up (sw.js). If nothing has been confirmed REWAKE seconds later, the phone is
+      // woken once more, and after GIVE_UP the alert is closed as never confirmed. One extra wake-up, not a series:
+      // every wake-up has to put something on the screen, and a phone that is simply slow should not buzz repeatedly.
+      mark(jobs.filter((j) => !j.own).map((j) => j.id), 'UPDATE jobs SET done = ?', now);
+      for (const j of jobs.filter((x) => x.own)) { if (j.wakes) again++; stmts.push(env.DB.prepare('UPDATE jobs SET sent = COALESCE(sent, ?), wakes = wakes + 1, next = ? WHERE id = ? AND done IS NULL').bind(now, now + (j.wakes ? GIVE_UP : REWAKE), j.id)); }
+    }
+    else if (st === 404 || st === 410) { stmts.push(env.DB.prepare('DELETE FROM subs WHERE endpoint = ?').bind(ep)); stmts.push(env.DB.prepare('DELETE FROM rules WHERE endpoint = ?').bind(ep)); mark(ids, 'UPDATE jobs SET done = -1'); }
     else { // a failure that may pass: back off 1, 2, 4, 8 minutes, and stop after half an hour
       stmts.push(env.DB.prepare('UPDATE subs SET fails = fails + 1 WHERE endpoint = ?').bind(ep));
       const dead = jobs.filter((j) => now - j.t > GIVE_UP).map((j) => j.id); const alive = jobs.filter((j) => now - j.t <= GIVE_UP);
@@ -191,7 +220,7 @@ async function deliver(env, now) {
   }
   stmts.push(env.DB.prepare('DELETE FROM jobs WHERE t < ?').bind(now - 2 * 86400)); // the outbox is not an archive
   for (let k = 0; k < stmts.length; k += 50) await env.DB.batch(stmts.slice(k, k + 50));
-  return { phones: by.size, delivered: ok, retry, statuses };
+  return { phones: by.size, delivered: ok, retry, again, statuses };
 }
 
 // Push services a phone or browser can hand us. Anything else is refused, so this cannot be used to make the logger call arbitrary addresses.
@@ -233,8 +262,17 @@ async function runBrain(env, now, scan, sp, al, newAdds, news, notes) {
     if (need.length) {
       const nq = need.map(() => '?').join(','); const rows = ((await env.DB.prepare("SELECT t, src, event, a_bid, a_ask, b_bid, b_ask, a_ticker, b_ticker FROM gsnaps WHERE state = 'upcoming' AND t >= ? AND event IN (" + nq + ') ORDER BY t DESC LIMIT 4000').bind(now - 12 * 3600, ...need.map((g) => g.event)).all()).results) || [];
       for (const g of need) {
+        // The app works the pre-game price out from Kalshi's own minute-by-minute history and shows it on the game's
+        // page. When the row carries it (pv), that same figure is what is stored here, so the page and the logger
+        // cannot start from different numbers. pv with no pa means the app could not read the history this minute:
+        // nothing is stored and it is asked again next minute. Only an older build of the app, which sends neither,
+        // falls back to the rows this logger saved before the start.
+        let rec;
+        if (g.pv) { if (g.pa === undefined) continue; const pa = qn(g.pa); const pt = qn(g.pt); rec = { event: g.event, ticker: g.at || null, p: pa !== null && pa > 0 && pa < 1 ? pa : null, t: pt !== null ? pt : now }; }
+        else {
         const mine = rows.filter((r) => r.event === g.event).map((r) => alignRow(r, g)).filter(Boolean).map((r) => ({ t: r.src || r.t, bid: r.a_bid, ask: r.a_ask }));
-        const pg = core.pregame(mine, g.start || null); const rec = { event: g.event, ticker: g.at || null, p: pg ? pg.p : null, t: pg ? pg.t : now };
+        const pg = core.pregame(mine, g.start || null); rec = { event: g.event, ticker: g.at || null, p: pg ? pg.p : null, t: pg ? pg.t : now };
+        }
         await env.DB.prepare('INSERT OR IGNORE INTO pregame (event, ticker, p, t) VALUES (?,?,?,?)').bind(rec.event, rec.ticker, rec.p, rec.t).run(); kept.set(g.event, rec);
       }
     }
@@ -256,17 +294,21 @@ async function runBrain(env, now, scan, sp, al, newAdds, news, notes) {
   // news analyst: a key player ruled out (back the other side) or cleared (back his side), only when the game is quoted
   for (const n of news) {
     const g = byEvent.get(n.i.event); if (!g) continue; const mine = g.a === n.i.team ? 'a' : 'b'; const k = n.fade ? (mine === 'a' ? 'b' : 'a') : mine; const ask = k === 'a' ? g.aa : g.ba; if (!(ask > 0.03 && ask < 0.97)) continue;
-    found.push({ id: 'injury_news|' + n.i.id + '|' + n.i.tag, setup: 'injury_news', lg: g.lg, event: g.event, side: k, name: k === 'a' ? g.an || g.a : g.bn || g.b, ticker: k === 'a' ? g.at : g.bt, title: (g.an || g.a) + ' v ' + (g.bn || g.b), url: '/#m=' + g.event, entry: ask, target: null, deadline: now + 20 * 60, model: null, t: now,
+    found.push({ id: 'injury_news|' + n.i.id + '|' + n.i.tag, setup: 'injury_news', lg: g.lg, event: g.event, side: k, name: k === 'a' ? g.an || g.a : g.bn || g.b, ticker: k === 'a' ? g.at : g.bt, title: (g.an || g.a) + ' v ' + (g.bn || g.b), url: '/#m=' + g.event, entry: ask, quote: { bid: k === 'a' ? g.ab : g.bb, ask }, target: null, deadline: exitBy('injury_news', now), model: null, t: now,
       why: n.i.name + ' (' + n.i.teamName + ') ' + (n.fade ? 'is ' + n.i.tag.toLowerCase() : 'is cleared') + '. Tracks where the price is 5, 15 and 20 minutes later.' });
   }
   // wallet analyst: every big add, followed for an hour at the price we saw it
-  for (const a of newAdds) if (a.cur > 0.03 && a.cur < 0.97 && a.lean !== 'against' && !a.quiet) found.push({ id: 'whale_add|' + a.id + '|' + a.last, setup: 'whale_add', lg: a.cat, event: a.id, side: String(a.outcome || ''), name: a.whale, ticker: null, title: a.title, url: '/#alerts', entry: a.cur, target: null, deadline: now + 3600, model: null, t: now, ctx: { cond: a.cond, outcome: a.outcome, usd: a.added, mm: a.maker ? (a.maker.is ? a.maker.kind || 'maker' : false) : undefined }, why: a.whale + ' added ' + kUsd(a.added) + ' on ' + (a.outcome || 'one side') + ' at ' + cents(a.paid) + '. Tracks the price for the next hour.' });
+  for (const a of newAdds) if (a.cur > 0.03 && a.cur < 0.97 && a.lean !== 'against' && !a.quiet) found.push({ id: 'whale_add|' + a.id + '|' + a.last, setup: 'whale_add', lg: a.cat, event: a.id, side: String(a.outcome || ''), name: a.whale, ticker: null, title: a.title, url: '/#alerts', entry: a.cur, target: null, deadline: exitBy('whale_add', now), model: null, t: now, ctx: { cond: a.cond, outcome: a.outcome, usd: a.added, mm: a.maker ? (a.maker.is ? a.maker.kind || 'maker' : false) : undefined }, why: a.whale + ' added ' + kUsd(a.added) + ' on ' + (a.outcome || 'one side') + ' at ' + cents(a.paid) + '. Tracks the price for the next hour.' });
   // open the new ones
-  let opened = 0;
+  let opened = 0; const refused = {};
   if (found.length) {
-    const ids = [...new Set(found.map((f) => f.id))].slice(0, 90); const have = new Set((((await env.DB.prepare('SELECT id FROM signals WHERE id IN (' + ids.map(() => '?').join(',') + ')').bind(...ids).all()).results) || []).map((r) => r.id));
+    const ids = [...new Set(found.flatMap((f) => [f.id].concat(legacyIds(f))))].slice(0, 90); const have = new Map((((await env.DB.prepare('SELECT id, ticker FROM signals WHERE id IN (' + ids.map(() => '?').join(',') + ')').bind(...ids).all()).results) || []).map((r) => [r.id, r.ticker]));
     for (const f of found) {
-      if (have.has(f.id) || !(f.entry > 0 && f.entry < 1)) continue; have.add(f.id); opened++;
+      if (have.has(f.id)) continue;
+      if (legacyIds(f).some((id) => have.has(id) && (!have.get(id) || have.get(id) === f.ticker))) continue; // the same trade, saved before ids named the market
+      // One gate for every setup, before anything is saved or any phone is told: see entryCheck.
+      const bad = entryCheck(f, now); if (bad) { refused[bad] = (refused[bad] || 0) + 1; continue; }
+      have.set(f.id, f.ticker || null); opened++;
       const row = Object.assign({}, f, { ctx: f.ctx ? JSON.stringify(f.ctx) : null, status: 'open', why: String(f.why || '').slice(0, 400), title: String(f.title || '').slice(0, 160) });
       await env.DB.prepare('INSERT OR IGNORE INTO signals (' + COLS.join(', ') + ') VALUES (' + COLS.map(() => '?').join(',') + ')').bind(...COLS.map((c) => nul(row[c]))).run();
       const S = SETUPS[f.setup]; if (S && S.push) notes.push({ id: 's-' + f.id, t: now, kind: 'signal', url: f.url, title: f.name + ' ' + cents(f.entry) + ': ' + S.label, body: f.why + ' ' + S.basis + ' Opened as a paper trade.' });
@@ -340,7 +382,7 @@ async function runBrain(env, now, scan, sp, al, newAdds, news, notes) {
     if (res) { const exit = res === 'yes' ? 1 : res === 'no' ? 0 : res.scalar; await env.DB.prepare('UPDATE signals SET exit = ?, net = ?, verified = 1 WHERE id = ?').bind(exit, netCents(sg, 'settled', exit), sg.id).run(); }
     else await env.DB.prepare("UPDATE signals SET status = 'open', exit = NULL, exit_t = NULL, net = NULL WHERE id = ?").bind(sg.id).run(); // not decided yet: it was closed too early
   }
-  return { found: found.length, opened, open: nOpen, closed, rechecked: fixed, unmanaged: oldest && oldest.t ? Math.max(0, now - oldest.t) : 0 };
+  return { found: found.length, opened, refused: Object.keys(refused).length ? refused : undefined, open: nOpen, closed, rechecked: fixed, unmanaged: oldest && oldest.t ? Math.max(0, now - oldest.t) : 0 };
 }
 // Kalshi's confirmed result for one market: 'yes', 'no', or null while it is undecided or unreachable.
 async function kalshiResult(ticker) {
@@ -527,8 +569,9 @@ export default {
           env.DB.prepare('SELECT COUNT(*) n FROM snaps WHERE t >= ?').bind(day).first(), env.DB.prepare('SELECT COUNT(*) n FROM alerts').first(), env.DB.prepare('SELECT MIN(t) t FROM snaps').first(),
           env.DB.prepare('SELECT COUNT(*) n FROM gsnaps').first(), env.DB.prepare('SELECT COUNT(*) n FROM injlog').first(), env.DB.prepare('SELECT COUNT(*) n FROM inj').first(),
         ]);
-        const queued = await env.DB.prepare('SELECT COUNT(*) n, MIN(t) t FROM jobs WHERE done IS NULL').first();
-        return json({ ok: true, now: Math.floor(Date.now() / 1000), model: REPORT.model, last: last ? JSON.parse(last) : null, queue: { waiting: queued ? queued.n : 0, oldest: queued && queued.t ? Math.floor(Date.now() / 1000) - queued.t : 0 }, phones: subs.n, snapshots: snaps.n, snapshots24h: snaps24.n, alertsLogged: alerts.n, since: firstSnap ? firstSnap.t : null, gameSnapshots: gs.n, injuryChanges: il.n, injuriesTracked: tracked.n });
+        // queue.unconfirmed: the push service took the wake-up, and the phone has not yet said it showed the alert
+        const queued = await env.DB.prepare('SELECT COUNT(*) n, MIN(t) t, SUM(sent IS NOT NULL AND got IS NULL) u FROM jobs WHERE done IS NULL').first();
+        return json({ ok: true, now: Math.floor(Date.now() / 1000), model: REPORT.model, last: last ? JSON.parse(last) : null, queue: { waiting: queued ? queued.n : 0, unconfirmed: queued && queued.u ? queued.u : 0, oldest: queued && queued.t ? Math.floor(Date.now() / 1000) - queued.t : 0 }, phones: subs.n, snapshots: snaps.n, snapshots24h: snaps24.n, alertsLogged: alerts.n, since: firstSnap ? firstSnap.t : null, gameSnapshots: gs.n, injuryChanges: il.n, injuriesTracked: tracked.n });
       }
       if (url.pathname === '/subscribe' && req.method === 'POST') {
         const b = await req.json().catch(() => null); const ep = b && b.endpoint;
@@ -564,12 +607,21 @@ export default {
           if (typeof ep === 'string' && ep.length <= 1000) {
             const key = await sha(ep); const acked = new Set(JSON.parse((await kvGet(env, 'ack:' + key)) || '[]'));
             for (const n of JSON.parse((await kvGet(env, 'pn:' + key)) || '[]')) if (now - n.t < 900 && !acked.has(n.id)) own.push(Object.assign({ mine: true }, n));
-            const rows = ((await env.DB.prepare('SELECT id, note FROM jobs WHERE endpoint = ? AND note IS NOT NULL AND got IS NULL AND t >= ? ORDER BY t DESC, id LIMIT 12').bind(ep, now - 3600).all()).results) || [];
+            // a cancelled alert (its rule was removed, paused or edited) is never listed
+            const rows = ((await env.DB.prepare('SELECT id, note FROM jobs WHERE endpoint = ? AND note IS NOT NULL AND got IS NULL AND (done IS NULL OR done >= 0) AND t >= ? ORDER BY t DESC, id LIMIT 12').bind(ep, now - 3600).all()).results) || [];
             for (const r of rows) { try { own.push(Object.assign({ mine: true }, JSON.parse(r.note), { id: r.id })); } catch (e) { /* skip a malformed note */ } }
             shared = shared.filter((n) => !acked.has(n.id)); waiting = own.length;
-            // A phone still running the service worker from before acknowledgements never says what it showed. For it,
-            // handing over is the acknowledgement, as it used to be, so it is not shown the same alert on every wake-up.
-            if (b.v !== 2 && rows.length) await env.DB.prepare('UPDATE jobs SET got = ? WHERE endpoint = ? AND got IS NULL AND id IN (' + rows.map(() => '?').join(',') + ')').bind(now, ep, ...rows.map((r) => r.id)).run();
+            // A phone still running the service worker from before acknowledgements never says what it showed, and it
+            // shows three at most (the first three of the newest minute). So it is handed exactly those three, they are
+            // counted as shown, and if more of its own are waiting it is woken again for them.
+            if (b.v !== 2) {
+              own.sort((x, y) => y.t - x.t); const all = own.concat(shared); const show = all.length ? all.filter((n) => all[0].t - n.t < 90).slice(0, 3) : [];
+              const mine = show.filter((n) => n.mine).map((n) => n.id); const jobIds = mine.filter((id) => rows.some((r) => r.id === id));
+              if (mine.length) await kvSet(env, 'ack:' + key, JSON.stringify(mine.concat([...acked].filter((x) => mine.indexOf(x) < 0)).slice(0, 80)));
+              if (jobIds.length) await env.DB.prepare('UPDATE jobs SET got = ?, done = COALESCE(done, ?) WHERE endpoint = ? AND got IS NULL AND id IN (' + jobIds.map(() => '?').join(',') + ')').bind(now, now, ep, ...jobIds).run();
+              if (rows.length > jobIds.length && (await env.DB.prepare('SELECT 1 x FROM subs WHERE endpoint = ?').bind(ep).first())) await env.DB.prepare('INSERT OR IGNORE INTO jobs (id, endpoint, note, t, tries, next) VALUES (?,?,NULL,?,0,?)').bind('o:' + now + ':' + key, ep, now, now).run();
+              return json({ now, notes: show, waiting: rows.length - jobIds.length });
+            }
           }
         }
         own.sort((x, y) => y.t - x.t);
@@ -580,9 +632,9 @@ export default {
         const ids = b && Array.isArray(b.ids) ? [...new Set(b.ids.filter((x) => typeof x === 'string' && x.length > 0 && x.length <= 300))].slice(0, 20) : [];
         if (typeof ep !== 'string' || ep.length > 1000 || !ids.length) return json({ error: 'nothing to acknowledge' }, 400);
         const key = await sha(ep); const old = JSON.parse((await kvGet(env, 'ack:' + key)) || '[]'); await kvSet(env, 'ack:' + key, JSON.stringify(ids.concat(old.filter((x) => ids.indexOf(x) < 0)).slice(0, 80)));
-        await env.DB.prepare('UPDATE jobs SET got = ? WHERE endpoint = ? AND got IS NULL AND id IN (' + ids.map(() => '?').join(',') + ')').bind(now, ep, ...ids).run();
+        await env.DB.prepare('UPDATE jobs SET got = ?, done = COALESCE(done, ?) WHERE endpoint = ? AND got IS NULL AND id IN (' + ids.map(() => '?').join(',') + ')').bind(now, now, ep, ...ids).run(); // displayed: the alert is finished, and is not woken for again
         // Its own alerts still waiting (more fired than one wake-up shows): wake it again on the next run.
-        const left = ((await env.DB.prepare('SELECT COUNT(*) n FROM jobs WHERE endpoint = ? AND note IS NOT NULL AND got IS NULL AND t >= ?').bind(ep, now - 3600).first()) || {}).n || 0;
+        const left = ((await env.DB.prepare('SELECT COUNT(*) n FROM jobs WHERE endpoint = ? AND note IS NOT NULL AND got IS NULL AND (done IS NULL OR done >= 0) AND t >= ?').bind(ep, now - 3600).first()) || {}).n || 0;
         if (left && (await env.DB.prepare('SELECT 1 x FROM subs WHERE endpoint = ?').bind(ep).first())) await env.DB.prepare('INSERT OR IGNORE INTO jobs (id, endpoint, note, t, tries, next) VALUES (?,?,NULL,?,0,?)').bind('o:' + now + ':' + key, ep, now, now).run();
         return json({ ok: true, left });
       }
@@ -595,15 +647,18 @@ export default {
           return json({ rules: (r.results || []).map((x) => Object.assign({}, x, { id: String(x.id).slice(owner.length + 1) })) });
         }
         if (!cid) return json({ error: 'bad alert id' }, 400);
-        if (url.pathname === '/rules/delete') { await env.DB.prepare('DELETE FROM rules WHERE id = ?').bind(owner + ':' + cid).run(); return json({ ok: true }); }
+        // An alert already queued for this rule (waiting on a retry, or sent and not yet shown) belongs to the rule as it was.
+        // Removing, pausing or editing the rule cancels it, so the phone is never shown an alert for a rule it no longer has.
+        const pre = 'r:' + owner + ':' + cid + ':'; const cancel = env.DB.prepare('UPDATE jobs SET done = -1 WHERE endpoint = ? AND done IS NULL AND got IS NULL AND substr(id, 1, ?) = ?').bind(ep, pre.length, pre);
+        if (url.pathname === '/rules/delete') { await env.DB.batch([env.DB.prepare('DELETE FROM rules WHERE id = ?').bind(owner + ':' + cid), cancel]); return json({ ok: true }); }
         if (url.pathname !== '/rules') return json({ error: 'not found' }, 404);
         const price = Number(b.price);
         if (typeof b.ticker !== 'string' || !/^KX[A-Z0-9]{2,30}(-[A-Z0-9]{1,30}){2}$/.test(b.ticker) || ['bid>=', 'bid<=', 'ask<='].indexOf(b.op) < 0 || !(price >= 0.01 && price <= 0.99)) return json({ error: 'That alert is not valid.' }, 400);
-        const mine = await env.DB.prepare('SELECT COUNT(*) n FROM rules WHERE endpoint = ? AND fired IS NULL').bind(ep).first();
+        const mine = await env.DB.prepare('SELECT COUNT(*) n FROM rules WHERE endpoint = ? AND fired IS NULL AND id != ?').bind(ep, owner + ':' + cid).first(); // changing an alert you already have is not one more alert
         if (mine.n >= MAX_RULES) return json({ error: 'You have ' + MAX_RULES + ' open alerts. Remove one first.' }, 429);
         const link = typeof b.url === 'string' && /^\/#m=[A-Za-z0-9%_-]{1,90}$/.test(b.url) ? b.url : '/#alerts';
-        await env.DB.prepare('INSERT INTO rules (id, endpoint, ticker, title, op, price, url, created, fired) VALUES (?,?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET ticker = excluded.ticker, url = excluded.url, price = excluded.price, op = excluded.op, title = excluded.title, fired = NULL, created = excluded.created, checked = NULL') // an edited alert keeps its id; its market can change with it
-          .bind(owner + ':' + cid, ep, b.ticker, String(b.title || 'Price alert').slice(0, 120), b.op, price, link, now).run();
+        await env.DB.batch([env.DB.prepare('INSERT INTO rules (id, endpoint, ticker, title, op, price, url, created, fired) VALUES (?,?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET ticker = excluded.ticker, url = excluded.url, price = excluded.price, op = excluded.op, title = excluded.title, fired = NULL, created = excluded.created, checked = NULL, tried = NULL') // an edited alert keeps its id; its market can change with it
+          .bind(owner + ':' + cid, ep, b.ticker, String(b.title || 'Price alert').slice(0, 120), b.op, price, link, now), cancel]);
         return json({ ok: true });
       }
       if (url.pathname === '/probe') { // can the logger reach Kalshi's quotes? Used to check price alerts end to end.
