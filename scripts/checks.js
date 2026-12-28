@@ -71,7 +71,9 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
       sl = (await scanOne(w, now - 10800, o)).alerts.filter((x) => x.sell); assert.strictEqual(sl[0].kind, 'switch'); assert.strictEqual(sl[0].to, 'B'); assert.strictEqual(sl[0].bought, 50000);
       trades = [Object.assign({}, sell, { usdc_size: 9000 })]; assert.strictEqual((await scanOne(w, now - 10800, o)).alerts.length, 0, 'a small sale is not news');
       positions = [{ status: 'OPEN', outcome_index: 0, outcome: 'A', current_size: 100000, total_size: 100000, avg_price: 0.6, current_price: 0.62, first_entry_at: now - 600 }];
-      trades = [buy, Object.assign({}, buy, { side: 'SELL', usdc_size: 20000, timestamp: now - 300 })]; assert.strictEqual((await scanOne(w, now - 10800, o)).alerts[0].added, 40000, 'the add is what it bought less what it sold');
+      // (the sale now carries its own share count, a third of the buy at the same price. It used to inherit the buy's 100,000
+      // shares, which made it "sold every share for a third of the money": no shares added at all.)
+      trades = [buy, Object.assign({}, buy, { side: 'SELL', usdc_size: 20000, size: 100000 / 3, timestamp: now - 300 })]; assert.strictEqual((await scanOne(w, now - 10800, o)).alerts[0].added, 40000, 'the add is what it bought less what it sold');
     } finally { global.fetch = realFetch; }
   });
 
@@ -158,7 +160,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     const ruleHit = new Function('has', 'Core', line(/var ruleHit = function \(r, s\) \{[\s\S]*?: false\); \};/) + ' return ruleHit;')(has, Core);
     assert.strictEqual(ruleHit({ op: 'bid<=', price: 0.5 }, { bid: 0.48, ask: 0.5 }), true); assert.strictEqual(ruleHit({ op: 'bid<=', price: 0.5 }, { bid: 0, ask: null }), false, 'no asks means no quote');
     assert.strictEqual(ruleHit({ op: 'bid>=', price: 0.8 }, { bid: 0.8, ask: 0.82 }), true); assert.strictEqual(ruleHit({ op: 'ask<=', price: 0.3 }, { bid: 0.2, ask: 0 }), false);
-    const fns = new Function('has', 'Core', [line(/var takerFee = Core\.takerFee;/), line(/var venueOf = function \(x\) \{.*?\};/), line(/var feeAt = function \(venue, p, n\) \{.*?\};/), line(/function pnlOf\(x\) \{.*\}/)].join('\n') + ' return { feeAt: feeAt, pnlOf: pnlOf, venueOf: venueOf };')(has, Core);
+    const fns = new Function('has', 'Core', [line(/var takerFee = Core\.takerFee;/), line(/var venueOf = function \(x\) \{.*?\};/), line(/var feeAt = function \(venue, p, n, mult\) \{.*?\};/), line(/function pnlOf\(x\) \{.*\}/)].join('\n') + ' return { feeAt: feeAt, pnlOf: pnlOf, venueOf: venueOf };')(has, Core);
     assert.strictEqual(fns.feeAt('kalshi', 0.5, 100), 1.75); assert.strictEqual(fns.feeAt('polymarket', 0.5, 100), 0, 'Kalshi fees are never applied to another venue');
     assert.strictEqual(fns.venueOf({}), 'kalshi', 'positions saved before venues existed are Kalshi');
     const k = { venue: 'kalshi', status: 'sold', qty: 100, exit: 0.8, cost: 100 * 0.5 + 1.75 }; assert.strictEqual(Math.round(fns.pnlOf(k) * 100), Math.round((80 - 1.12 - 51.75) * 100));

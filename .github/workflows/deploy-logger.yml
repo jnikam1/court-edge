@@ -1,28 +1,51 @@
 name: Deploy logger
 # Puts worker/ on Cloudflare. Needs two repository secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
+# The checks run first, in a job that has no secrets. Only if they pass does the deploy job start.
 on:
   push:
     branches: [main]
-    paths: ['worker/**', 'assets/core.js', '.github/workflows/deploy-logger.yml'] # core.js is bundled into the logger: the shared score model and quote rules
+    paths: ['worker/**', 'assets/core.js', 'scripts/d1-id.js', '.github/workflows/deploy-logger.yml'] # core.js is bundled into the logger: the shared score model and quote rules
   workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: deploy-logger
+  cancel-in-progress: false
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm test
   deploy:
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      # The database the logger is for. Set the repository variable D1_DATABASE if yours has another name.
+      D1_DATABASE: ${{ vars.D1_DATABASE || 'court-edge' }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
-      - name: Find the D1 database
+          node-version: 24
+      - name: Find the D1 database by name, or stop
         working-directory: worker
         run: |
           npx --yes wrangler@4 d1 list --json > /tmp/d1.json
-          ID=$(node -e "const l=JSON.parse(require('fs').readFileSync('/tmp/d1.json','utf8')); const d=l.find(x=>x.name==='court-edge')||(l.length===1?l[0]:null); if(!d){console.error('No D1 database named court-edge. Found: '+l.map(x=>x.name).join(', '));process.exit(1)} process.stdout.write(d.uuid||d.database_id||d.id)")
-          sed -i "s/__D1_ID__/$ID/; s/database_name = \"court-edge\"/database_name = \"$(node -e "const l=JSON.parse(require('fs').readFileSync('/tmp/d1.json','utf8')); const d=l.find(x=>x.name==='court-edge')||l[0]; process.stdout.write(d.name)")\"/" wrangler.toml
+          ID=$(node ../scripts/d1-id.js /tmp/d1.json "$D1_DATABASE")
+          sed -i "s/__D1_ID__/$ID/; s/database_name = \"court-edge\"/database_name = \"$D1_DATABASE\"/" wrangler.toml
+          grep -q "database_id = \"$ID\"" wrangler.toml
       - name: Deploy
         working-directory: worker
         run: npx --yes wrangler@4 deploy

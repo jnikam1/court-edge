@@ -57,7 +57,7 @@
       var s = samples[i]; if (!s || num(s.t) === null) continue;
       if (num(start) !== null && (s.t > start + grace || s.t < start - maxAge)) continue;
       var b = num(s.bid); var a = num(s.ask); var p = num(s.p);
-      if (p === null) { if (b === null || a === null || b <= 0 || a >= 1 || b > a || a - b > 0.1) continue; p = (b + a) / 2; }
+      if (p === null) { if (b === null || a === null || b <= 0 || a >= 1 || b > a || a - b > 0.1 + 1e-9) continue; p = (b + a) / 2; } // 1e-9: 0.11 - 0.01 is 0.09999999999999999 but 0.4 - 0.3 is 0.10000000000000003, and both are a 10c spread
       if (p <= 0 || p >= 1) continue;
       if (!best || s.t >= best.t) best = { p: Math.round(p * 1000) / 1000, t: s.t };
     }
@@ -99,8 +99,23 @@
   }
 
   // Kalshi's fee for taking a price: 7% of p(1-p) per contract, rounded up to the cent for the whole order.
-  function takerFee(p, n) { return Math.ceil(0.07 * n * p * (1 - p) * 100 - 1e-9) / 100; }
-  function makerFee(p, n) { return Math.ceil(0.0175 * n * p * (1 - p) * 100 - 1e-9) / 100; }
+  // mult: the series' own fee multiplier (Kalshi publishes one per series; 1 for the game and match markets as of
+  // FEES.asOf). It scales both fees. Left out or not a positive number, it is 1.
+  var FEES = { asOf: '2026-12-28', taker: 0.07, maker: 0.0175, note: 'per contract, times p(1-p), rounded up to the cent per order; times the series multiplier' };
+  function feeMult(m) { return typeof m === 'number' && isFinite(m) && m > 0 ? m : 1; }
+  function takerFee(p, n, mult) { return Math.ceil(FEES.taker * feeMult(mult) * n * p * (1 - p) * 100 - 1e-9) / 100; }
+  function makerFee(p, n, mult) { return Math.ceil(FEES.maker * feeMult(mult) * n * p * (1 - p) * 100 - 1e-9) / 100; }
+  // Is a price on the cent grid? Kalshi quotes some markets in fractions of a cent. This app keeps whole cents, so a
+  // 27.4c ask is not "27c": there is no 27c offer. Off the grid, a price is shown as it is and never filled in for you.
+  function onCent(p) { return typeof p === 'number' && isFinite(p) && Math.abs(p * 100 - Math.round(p * 100)) < 1e-6; }
+  // What a quote can be used for when buying, in one answer, so every screen words it the same way.
+  // Returns { ok, ask, why, size, sized }: size is how many are offered at the ask (null when the venue does not say).
+  function entry(q, now, maxAge) {
+    var b = buyable(q, now, maxAge); var size = q ? num(q.askSize) : null;
+    if (!b.ok) return { ok: false, ask: null, why: b.why, size: size, sized: size !== null };
+    if (!onCent(b.ask)) return { ok: false, ask: b.ask, why: 'grid', size: size, sized: size !== null };
+    return { ok: true, ask: b.ask, why: null, size: size, sized: size !== null };
+  }
   // The most contracts a budget buys once the fee is counted. $50 at 27c is 176 contracts ($49.95 all in), not the
   // 185 that $50 / 27c suggests, which would cost $52.51.
   // The cost with the fee only ever rises with the count, so the answer is found by halving the range: about twenty
@@ -121,6 +136,6 @@
   }
 
   return { MODEL_VERSION: MODEL_VERSION, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
-    sideOf: sideOf, sellable: sellable, buyable: buyable, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor, sellNow: sellNow,
+    sideOf: sideOf, sellable: sellable, buyable: buyable, entry: entry, onCent: onCent, FEES: FEES, feeMult: feeMult, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor, sellNow: sellNow,
     QUOTE_MAX_MS: 90000 }; // how old a quote may be and still be acted on, in the page and everywhere else
 });

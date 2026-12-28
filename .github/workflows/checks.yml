@@ -1,0 +1,25 @@
+name: Checks
+# Runs the project's offline checks on every pull request and on pushes to main. It reads the repository and nothing
+# else: no secrets, no deploy, no network calls from the checks themselves (they use made-up data and a mock network).
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm test
+      - run: node scripts/evaluate.js --example

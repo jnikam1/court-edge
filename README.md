@@ -79,14 +79,57 @@ A price alert that is reached is marked and queued in one database transaction (
 
 The matchup page and the Positions tab judge a sale the same way (`saleOf`): by the quote's own time, and on Kalshi only for the contracts known to be bid for. An amount that cannot be verified is shown as an estimate. "Mark sold at" and an untouched "Track a position" sheet are both checked again at the tap against the price as it is then: if it has moved, nothing is recorded and the new figure is shown. Numbers that were typed are kept as typed. All of these are records on the device; nothing is sent to Kalshi or Polymarket.
 
+## What the consolidated audit changed (December 28, 2026)
+
+**One rule for a price you can act on.** `assets/core.js` now answers three questions the same way for the page, the server and the logger: can this ask be taken (`buyable`: inside 0 to 100¢, something offered at it when the venue says how much, not under the bid, current), can this bid be sold into (`sellable`), and can the app fill this price in for you (`entry`: all of that, and on the whole-cent grid). An ask with nothing behind it, a crossed book, a closed or crossed Polymarket market, a quote older than 90 seconds and a price in fractions of a cent are never filled in. You can still type what you actually paid. Exact 10¢ spreads all count as a pre-game quote, and fees take the series' own multiplier (`takerFee(p, n, mult)`).
+
+**The market, not the row.** A trade sheet holds the market's ticker. The page keeps refreshing behind an open sheet and the two teams can swap rows, so the side is worked out again from the ticker at every use. Every list and every matchup page feeds one quote store through one door (`takeList`, `takeOne`), each with the time the server built it, and an answer older than the one already held is refused. An alert can only be reached by a price from after it was made or last changed.
+
+**Storage that says no.** Writing the journal or the alerts can fail (full storage, private browsing). The page now says so, undoes the change and sends nothing to the logger for it. With more than 60 alerts, fired history is dropped first and an armed alert never is.
+
+**Alerts that end the same way in any order.** The logger compares revisions inside the statement that writes, in one transaction with the switch-off record and the cancelling of queued alerts. The same revision sent twice is one change. Rules are checked market by market (the 120 least recently asked about, then every open alert on them), and everything written about an alert is conditional on it still being the alert that was read. Jobs are claimed with a 90-second lease before they are pushed, eight pushes at a time, and the wake-ups for shared notes are a recorded debt that the next run pays if queueing failed.
+
+**Research alerts are opt-in.** The paper-trade setups (`nfl_dog_lead`, `nba_recovery`, `tennis_reprice`) have a short record or none. Their alerts are titled "Paper test", say "Research, not a recommendation", and go only to a phone that has switched on **Research alerts** in the Alerts tab. Your own price alerts, wallet moves and injury news do not depend on that switch. `RESEARCH_ALERTS = "all"` in `worker/wrangler.toml` sends them to every phone, as before.
+
+**The record.** `won` counts trades that made money after fees. Targets reached are counted separately, with how many of them were reached at a loss (`out.targetLost`). A trade opened from a pre-game price that was later corrected is flagged, left out of every total and shown as excluded. Each paper trade stores its terms (`ctx.terms`: model version, fee schedule date, contracts offered at entry, quote age, fill assumption). UFC favourites are bought only when a bout before them on the card has really ended, and a card is scored only when all its favourites have settled.
+
+**Wallets.** Direction is net shares. `added` is what the net shares cost, `cut` is what the net shares sold brought in, `cash` is dollars out minus dollars in and is never used as direction. "Sold out" needs a positions answer showing nothing left. A window that was not read to its start produces no alert. Both sides of a market are read from that market's own positions answer. A "Will X win the title?" future is netted with a match only when the wallet's book has that title for both teams and the two prices add to one.
+
+**Limits, in one place.** `GET /status` on the logger lists them (`limits`), with when each source last answered (`sources`), the last day of alert delivery (`own24h`: shown, seconds to shown, undelivered, never confirmed) and the queue. D1 takes 100 bound values a statement, and every list sent to it is cut to 90 or fewer. Working tables are trimmed daily (`RETENTION` in `worker/src/index.js`). History tables are kept.
+
+| Limit | Value |
+| --- | --- |
+| Phones signed up | 500 |
+| Open price alerts per phone | 30 |
+| Markets priced for alerts per run | 120 (more take turns, least recently asked first) |
+| Open paper trades managed per run | 300 (more take turns) |
+| Pushes in flight | 8 |
+| A request from the app's server | 20 seconds in all, retries included |
+| Server cache | 600 keys |
+
+**Where things live.** On your device only: positions, alerts as you set them, watchlist, budget. On the logger: your push address (it is the key to your alerts there), your armed alerts and the record of ones you switched off (14 days), queued alerts (2 days), and the research history. Turning alerts off removes your address and alerts from the logger.
+
+## Releases and rollback
+
+- Pull requests and pushes to main run `.github/workflows/checks.yml`: the offline checks on Node 24, with read-only access and no secrets.
+- The logger deploy tests first, then looks the D1 database up **by name** (`court-edge`, or the repository variable `D1_DATABASE`) and stops if it is not there. It no longer falls back to the only database in the account.
+- Schema changes are a numbered, append-only list (`MIGRATIONS`). The count applied is kept in `kv` (`schema`), so a start applies only what is new. Every change is an added column or table, so the previous logger build runs on the new schema unchanged: to roll back, redeploy the previous commit. Nothing needs to be undone in the database.
+- The page and the logger can be released in either order. A new page works with an old logger (unknown fields are ignored, research alerts simply stay as they were) and an old page works with a new logger (requests without a revision are treated as the newest change).
+- Optional, off by default: `ORIGINS` in `worker/wrangler.toml` limits changes to pages on the listed addresses. List every address you open the app from before turning it on.
+
 ## Checks
 
-`npm test` runs `scripts/checks.js` and `scripts/review-checks.js`, both offline. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
+`npm test` runs `scripts/checks.js`, `scripts/review-checks.js` and `scripts/audit-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
+
+## Evidence
+
+Nothing in this repository shows that a model here beats the market. It holds fitted numbers and paper-trade summaries on small samples with no held-out test. `node scripts/evaluate.js <records.json>` is the measuring stick for when dated observations exist: it scores the model against the market's own price on later events only, with every record of an event on one side of the split, and reports probability quality, calibration and the return from buying at the ask as three separate things, with an interval resampled by event. With no file it prints "Empirical results unavailable". `--example` runs it on made-up records to show the output.
 
 ## Not built yet (planned, none needs a paid service)
 
 - One snapshot of each list per minute, written once and read by the page, the logger and the alert check, in place of each asking separately.
 - Wallet activity read incrementally from a saved cursor per wallet, in place of re-reading three hours for all 43 wallets on every scan. This is the largest remaining cost on the hosting allowance.
 - Kalshi's authenticated market stream as an optional source of quotes with exchange timestamps. It needs an API key and a process that stays connected, which the free logger is not, so it stays optional.
-- Research: score win probability, "target before stop or deadline" and executable return after delay and depth as three separate things; test on later weeks grouped by game; compare with the market's own price as the baseline; keep a setup out of phone alerts until it has passed. NFL possession, down and distance, NBA late fouling and tennis serve data come after the data checks above have held for a while.
+- Research data: record every decision the engine was asked to make, taken or not, with its inputs and the quote it saw, so `scripts/evaluate.js` has something to score. Today only opened paper trades are stored. Replay with delay, partial depth and slippage comes after that. NFL possession, down and distance, NBA late fouling and tennis serve data are separate experiments for later.
+- Retention for the history tables (price rows, wallet log, injury changes, paper trades). They are kept in full today.
 

@@ -21,8 +21,13 @@ const claim = (id) => { if (state[id]) return false; state[id] = 1; order.push(i
 // the same alert twice. Where the browser offers no such storage, the logger's own "again" mark is what is left.
 const KEEP = 'ce-shown-v1'; const DAY = 86400000;
 const recall = async () => { try { if (typeof caches === 'undefined') return; const c = await caches.open(KEEP); const r = await c.match('/shown'); if (!r) return; for (const x of await r.json()) if (x && x[0] && Date.now() - x[1] < DAY && !state[x[0]]) { state[x[0]] = 2; order.push(x[0]); } } catch (err) { /* nothing remembered */ } };
-const remember = async (ids) => { try { if (typeof caches === 'undefined' || !ids.length) return; const c = await caches.open(KEEP); const r = await c.match('/shown'); let list = []; try { list = r ? await r.json() : []; } catch (err) { list = []; }
+// One write at a time. Two wake-ups finishing together each used to read the stored list, add their own id and write it
+// back, and the second write threw the first one's id away: after a restart and a lost acknowledgement that alert was
+// shown again. Each write now waits for the one before it, and starts from what is stored then.
+let saving = Promise.resolve();
+const write = async (ids) => { try { if (typeof caches === 'undefined' || !ids.length) return; const c = await caches.open(KEEP); const r = await c.match('/shown'); let list = []; try { list = r ? await r.json() : []; } catch (err) { list = []; }
   const now = Date.now(); list = ids.map((id) => [id, now]).concat(list.filter((x) => x && ids.indexOf(x[0]) < 0 && now - x[1] < DAY)).slice(0, 100); await c.put('/shown', new Response(JSON.stringify(list), { headers: { 'Content-Type': 'application/json' } })); } catch (err) { /* best effort */ } };
+const remember = (ids) => { saving = saving.then(() => write(ids), () => write(ids)); return saving; };
 // How long ago an alert was reached, in words, for one shown late.
 const late = (t) => { const s = Math.floor(Date.now() / 1000) - t; return !(t > 0) || s < 150 ? '' : s < 3600 ? Math.round(s / 60) + ' minutes ago: ' : 'Over an hour ago: '; };
 self.addEventListener('install', () => self.skipWaiting());

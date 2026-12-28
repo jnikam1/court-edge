@@ -72,7 +72,8 @@ export function gameSignals(g, prev, preA, now) {
   const pfav = Math.max(preA, 1 - preA); const fav = preA >= 0.5 ? 'a' : 'b'; const dog = fav === 'a' ? 'b' : 'a';
 
   // 1) NFL: a game priced close before kick-off, and the underdog's price has just crossed 62¢.
-  if (g.lg === 'nfl' && pfav <= 0.62) {
+  // At exactly 50-50 there is no underdog: calling 'b' one was an accident of which side is listed first.
+  if (g.lg === 'nfl' && pfav <= 0.62 && Math.abs(preA - 0.5) > 1e-9) {
     const s = S(dog); const p = P(dog);
     if (s.ask !== null && s.ask >= 0.62 && s.ask <= 0.72 && p && p.ask !== null && p.ask < 0.62) {
       out.push(base('nfl_dog_lead', dog, { id: 'nfl_dog_lead|' + g.event, target: 0.8, ctx: { lead: s.lead }, why: s.name + ' were ' + cents(1 - pfav) + ' before the game and are now ' + cents(s.ask) + ' (' + score + '). Plan: sell at 80¢, otherwise hold to the end.' }));
@@ -106,6 +107,8 @@ export function gameSignals(g, prev, preA, now) {
       }
     }
   }
+  // A series with its own fee multiplier carries it with the trade, so its result is worked out at that market's fees.
+  const fm = core.feeMult(num(g.fm)); if (fm !== 1) for (const o of out) o.ctx = Object.assign({}, o.ctx, { fm });
   return out;
 }
 
@@ -139,7 +142,11 @@ export function favStats(rows) {
   const done = rows.filter((r) => r.setup === 'ufc_fav' && r.status === 'settled' && (r.exit === 0 || r.exit === 1));
   const edges = [0.5, 0.6, 0.7, 0.8, 1.01];
   const buckets = edges.slice(0, -1).map((lo, i) => { const x = done.filter((r) => r.entry >= lo && r.entry < edges[i + 1]); return { lo, hi: Math.min(1, edges[i + 1]), n: x.length, won: x.filter((r) => r.exit === 1).length, avg: x.length ? r3(x.reduce((s, r) => s + r.entry, 0) / x.length) : null }; });
-  const cards = {}; for (const r of done) { let c = null; try { c = r.ctx ? (typeof r.ctx === 'string' ? JSON.parse(r.ctx) : r.ctx).card : null; } catch (e) { c = null; } if (c) (cards[c] = cards[c] || []).push(r); }
+  // A card's roll is counted only when every favourite taken on it has settled. Counting it while the biggest
+  // favourite was still open rolled the two that happened to finish first, and the figure changed once the card ended.
+  const cardKey = (r) => { let c = null; try { c = r.ctx ? (typeof r.ctx === 'string' ? JSON.parse(r.ctx) : r.ctx).card : null; } catch (e) { c = null; } return c; };
+  const unfinished = new Set(rows.filter((r) => r.setup === 'ufc_fav' && r.status === 'open').map(cardKey).filter(Boolean));
+  const cards = {}; for (const r of done) { let c = null; try { c = r.ctx ? (typeof r.ctx === 'string' ? JSON.parse(r.ctx) : r.ctx).card : null; } catch (e) { c = null; } if (c && !unfinished.has(c)) (cards[c] = cards[c] || []).push(r); }
   let n = 0; let hit = 0; let ret = 0; let pay = 0;
   for (const list of Object.values(cards)) {
     if (list.length < 2) continue; const two = list.slice().sort((x, y) => y.entry - x.entry).slice(0, 2);
@@ -149,20 +156,33 @@ export function favStats(rows) {
   return { fights: done.length, won: done.filter((r) => r.exit === 1).length, buckets, roll: { cards: n, hit, avgPayout: n ? r2(pay / n) : null, avgReturn: n ? r3(ret / n) : null } };
 }
 
+// Which set a tennis match is in (1, 2 or 3), from every source that says: the scoreboard's list of sets (a finished
+// set counts even before the next one is listed), the state, and Kalshi's own set markets. The highest wins. The stop
+// "out when this set ends" used to count scoreboard rows only, so it never came when the scoreboard listed the
+// finished set alone, or was missing altogether.
+export function setNow(m) {
+  if (!m) return null; let n = 0;
+  const done = (s) => Array.isArray(s) && num(s[0]) !== null && num(s[1]) !== null && ((Math.max(s[0], s[1]) >= 6 && Math.abs(s[0] - s[1]) >= 2) || Math.max(s[0], s[1]) >= 7);
+  const sets = m.pm && Array.isArray(m.pm.sets) ? m.pm.sets : null;
+  if (sets && sets.length) { const fin = sets.filter(done).length; n = Math.max(n, sets.length, fin + 1); }
+  if (m.state === 'set2') n = Math.max(n, 2); if (m.state === 'decider') n = Math.max(n, 3);
+  if (m.set1 && m.set1.winner) n = Math.max(n, 2); if (m.set2 && m.set2.winner) n = Math.max(n, 3);
+  return n || null;
+}
 // Tennis, after the first set: the live model against the price to buy. One look per set.
 export function tennisSignals(m, now) {
   const out = []; if (!m || !m.live || num(m.live.a) === null || !m.pm || !m.pm.sets || (m.state !== 'set2' && m.state !== 'decider')) return out;
   // The estimate moves by ten points or more with the server and the point score. Without both, and without a score
   // read in the last two and a half minutes, an apparent gap can be the wrong way round, so nothing is opened.
   if (!m.live.known || !num(m.live.at) || now - m.live.at > 150) return out;
-  const nSets = m.pm.sets.length;
+  const nSets = setNow(m);
   for (const k of ['a', 'b']) {
     const fair = k === 'a' ? m.live.a : 1 - m.live.a; const ask = num(m[k].ask); if (ask === null || ask <= 0.05 || ask >= 0.93) continue;
-    const fee = 0.07 * ask * (1 - ask);
+    const fm = core.feeMult(num(m.fm)); const fee = core.FEES.taker * fm * ask * (1 - ask);
     if (fair - ask - fee < 0.06) continue;
     const target = r2(fair - 0.01); if (target < ask + 0.03) continue;
     out.push({ id: 'tennis_reprice|' + m.event + '|' + nSets, setup: 'tennis_reprice', lg: 'tennis', event: m.event, side: k, name: m[k].name, ticker: m[k].ticker || null, title: m.a.name + ' v ' + m.b.name, url: '/#m=' + m.event,
-      entry: ask, quote: { bid: num(m[k].bid), ask }, model: r3(fair), target, deadline: exitBy('tennis_reprice', now), t: now, ctx: { sets: nSets },
+      entry: ask, quote: { bid: num(m[k].bid), ask, askSize: m[k].askSize }, model: r3(fair), target, deadline: exitBy('tennis_reprice', now), t: now, ctx: Object.assign({ sets: nSets }, fm !== 1 ? { fm } : {}),
       why: m[k].name + ' cost ' + cents(ask) + ' in set ' + nSets + '. Live model says ' + Math.round(fair * 100) + '%. Plan: sell at ' + cents(target) + ', out when this set ends or after 45 minutes.' });
   }
   return out;
@@ -172,8 +192,13 @@ export function tennisSignals(m, now) {
 export function netCents(sig, status, exit) {
   if (num(sig.entry) === null || num(exit) === null) return null;
   if (sig.setup === 'whale_add') return Math.round((exit - sig.entry) * 1000) / 10;
-  const feeIn = 7 * sig.entry * (1 - sig.entry);
-  const feeOut = status === 'settled' ? 0 : (status === 'target' ? 1.75 : 7) * exit * (1 - exit); // a resting sell at the target pays the smaller fee
+  // The fee schedule is the one in assets/core.js (FEES, dated), times the series' own multiplier when the trade
+  // carries one (ctx.fm). Per contract and unrounded: Kalshi rounds the fee up to the cent per ORDER, so one contract
+  // bought on its own costs more than this, and a real fill should be costed with core.takerFee for its own size.
+  let c = sig.ctx; if (typeof c === 'string') { try { c = JSON.parse(c); } catch (e) { c = null; } }
+  const fm = core.feeMult(c && num(c.fm)); const T = core.FEES.taker * 100 * fm; const M = core.FEES.maker * 100 * fm;
+  const feeIn = T * sig.entry * (1 - sig.entry);
+  const feeOut = status === 'settled' ? 0 : (status === 'target' ? M : T) * exit * (1 - exit); // a resting sell at the target pays the smaller fee
   return Math.round(((exit - sig.entry) * 100 - feeIn - feeOut) * 10) / 10;
 }
 
@@ -249,13 +274,19 @@ export const REPORT = {
   model: core.MODEL_VERSION,
   fees: 'Kalshi paper trades are net of fees: 7% of p(1-p) a contract to buy, the same to sell at the market, a quarter of that for a resting sale at the target, nothing at settlement.',
   whales: 'Whale figures are gross: the Polymarket price an hour after the add against the price when we saw it. No fee, spread or slippage is taken off, and we see the add up to five minutes after it happens.',
+  won: 'won counts trades that made money after fees. It is not the number of targets reached: a target can be reached at a loss once both fees are paid (out.targetLost).',
+  evidence: 'Paper trades on synthetic fills, small samples, no held-out test. They show what the rules did, not that the rules are profitable.',
   outcomes: 'target: sold at the plan\'s price. settled: held to the exchange\'s result. timeout: time ran out and it was sold at the bid. cancelled: the plan\'s own stop. missed: no sellable quote in the exit window, so no result. void: never priced. Missed and void trades are left out of every average.',
 };
 const SCORED = (r) => r.status !== 'open' && r.status !== 'void' && r.status !== 'missed' && num(r.net) !== null;
 // The scoreboard: how each setup has done on closed paper trades, with every kind of ending counted on its own.
 export function summarize(rows) {
-  const blank = (k) => ({ setup: k, open: 0, n: 0, won: 0, net: 0, m15: 0, m15n: 0, m5n: 0, from: null, to: null,
-    out: { target: 0, settledWon: 0, settledLost: 0, settledOther: 0, timeoutUp: 0, timeoutDown: 0, cancelled: 0, missed: 0, void: 0, flagged: 0 }, samples: { m5Missed: 0, m15Missed: 0 } });
+  // won counts trades that MADE money after fees (net above zero), whatever way they ended. It used to count every
+  // target reached, and a target two cents above a 42c entry is reached at a loss of 0.1c once both fees are paid.
+  // How a trade ended is counted separately in out (target, settled, timeout...), and targetLost says how many of the
+  // targets reached were not profitable.
+  const blank = (k) => ({ setup: k, open: 0, n: 0, won: 0, lost: 0, flat: 0, net: 0, best: null, worst: null, m15: 0, m15n: 0, m5n: 0, from: null, to: null,
+    out: { target: 0, targetLost: 0, settledWon: 0, settledLost: 0, settledOther: 0, timeoutUp: 0, timeoutDown: 0, cancelled: 0, missed: 0, void: 0, flagged: 0 }, samples: { m5Missed: 0, m15Missed: 0 } });
   const by = {};
   for (const r of rows) {
     const s = by[r.setup] = by[r.setup] || blank(r.setup); const miss = String(r.miss || '');
@@ -266,8 +297,10 @@ export function summarize(rows) {
     if (r.status === 'missed') { s.out.missed++; continue; }
     if (num(r.net) === null) continue;
     s.n++; s.net += r.net; if (num(r.t) !== null) { s.from = s.from === null ? r.t : Math.min(s.from, r.t); const e = num(r.exit_t) !== null ? r.exit_t : r.t; s.to = s.to === null ? e : Math.max(s.to, e); }
-    if (r.status === 'target') { s.out.target++; s.won++; }
-    else if (r.status === 'settled') { if (r.exit === 1) { s.out.settledWon++; s.won++; } else if (r.exit === 0) s.out.settledLost++; else s.out.settledOther++; }
+    if (r.net > 0) s.won++; else if (r.net < 0) s.lost++; else s.flat++;
+    s.best = s.best === null ? r.net : Math.max(s.best, r.net); s.worst = s.worst === null ? r.net : Math.min(s.worst, r.net);
+    if (r.status === 'target') { s.out.target++; if (!(r.net > 0)) s.out.targetLost++; }
+    else if (r.status === 'settled') { if (r.exit === 1) s.out.settledWon++; else if (r.exit === 0) s.out.settledLost++; else s.out.settledOther++; }
     else if (r.status === 'invalid') s.out.cancelled++;
     else if (r.net > 0) s.out.timeoutUp++; else s.out.timeoutDown++;
     if (num(r.m5) !== null) s.m5n++;
@@ -276,7 +309,7 @@ export function summarize(rows) {
   return Object.keys(SETUPS).map((k) => by[k] || blank(k)).map((s) => {
     const S = SETUPS[s.setup] || {}; // "no record yet" stops being true the moment there is one
     const basis = s.n ? String(S.basis || '').replace(/\s*New setup with no record yet\.\s*/g, ' ').trim() : S.basis || '';
-    return { setup: s.setup, label: S.label || s.setup, basis, open: s.open, n: s.n, won: s.won, avg: s.n ? Math.round(s.net / s.n * 10) / 10 : null, total: Math.round(s.net * 10) / 10,
+    return { setup: s.setup, label: S.label || s.setup, basis, research: !S.push, open: s.open, n: s.n, won: s.won, lost: s.lost, flat: s.flat, best: s.best, worst: s.worst, avg: s.n ? Math.round(s.net / s.n * 10) / 10 : null, total: Math.round(s.net * 10) / 10,
       m15: s.m15n ? Math.round(s.m15 / s.m15n * 10) / 10 : null, m15n: s.m15n, out: s.out, samples: s.samples, from: s.from, to: s.to };
   });
 }
