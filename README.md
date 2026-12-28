@@ -49,3 +49,33 @@ Never put the key in the code or the page.
 `lib/ufc.js` lists Kalshi's fight markets (`KXUFCFIGHT`) and, on a fight's page, its method, rounds and distance markets. Served through `/api/sports?league=ufc`.
 There is no live round feed yet, and Kalshi's time on a bout is its expected result time, not the walkout, so the app does not claim a fight is under way.
 The engine's `ufc_fav` setup buys every favourite on paper when the bout before it ends and holds to the result. It is record keeping, not a tip: it builds our own table of how often favourites win at each price, and what rolling the two biggest favourites of a card returns.
+
+## Rules shared by the page, the server and the logger
+
+`assets/core.js` is loaded three ways: a script tag in the page, `require()` in `lib/`, and an import in the logger (so a change to it redeploys the logger too). It holds the things that must never differ between them:
+
+- `winProb` (version in `MODEL_VERSION`): the score model for NBA and NFL. In overtime the better team keeps its edge, scaled to the time left.
+- `pregame`: the pre-game price, strictly from before the start. A price from after the start is never used.
+- `sideOf`: which side of a matchup a market ticker is right now. The two sides can swap places between refreshes (the order comes from whichever score source answered), so nothing that is kept between refreshes may remember "a" or "b". Positions, alerts, paper trades and stored game rows are all read by ticker.
+- `sellable` and `buyable`: when a quote is a price. No bid, a bid with no size, a bid above the ask, or a quote older than 90 seconds is not one.
+- `takerFee`, `contractsFor`: the fee, and how many contracts a budget buys with the fee counted.
+
+## How a paper trade can end
+
+`target` (sold at the plan's price), `settled` (Kalshi's own result, including a zero payout and a draw's set amount), `deadline` (time ran out, sold at the bid), `invalid` (the plan's own stop), `missed` (no sellable quote within 90 seconds of the exit time, so no result), `void` (never priced). Missed and void trades are left out of every average, for setups and for wallet grades alike. The 5 and 15 minute samples carry the time they were really seen (`m5_t`, `m15_t`); a sample nobody saw in time is listed in `miss` and never filled in from a later quote. Trades that are waiting on a sample or a deadline have Kalshi's quote for their own market asked for directly each minute, so they do not depend on how often the app's lists are polled.
+
+## Phone alerts
+
+A price alert that is reached is marked and queued in one database transaction (`jobs`), then delivered: one push per phone however many alerts are waiting, tried again after 1, 2, 4 and 8 minutes if the push service is briefly unreachable, dropped after half an hour. A phone's own alerts are listed first by `/latest` and always shown by `sw.js`, up to three, beside up to three shared notes. With more open alerts than one run can price (120 markets), the least recently checked go first; `/status` shows the queue and each run reports how long the longest-waiting rule has gone unchecked.
+
+## Checks
+
+`npm test` runs `scripts/checks.js` and `scripts/review-checks.js`, both offline. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
+
+## Not built yet (planned, none needs a paid service)
+
+- One snapshot of each list per minute, written once and read by the page, the logger and the alert check, in place of each asking separately.
+- Wallet activity read incrementally from a saved cursor per wallet, in place of re-reading three hours for all 43 wallets on every scan. This is the largest remaining cost on the hosting allowance.
+- Kalshi's authenticated market stream as an optional source of quotes with exchange timestamps. It needs an API key and a process that stays connected, which the free logger is not, so it stays optional.
+- Research: score win probability, "target before stop or deadline" and executable return after delay and depth as three separate things; test on later weeks grouped by game; compare with the market's own price as the baseline; keep a setup out of phone alerts until it has passed. NFL possession, down and distance, NBA late fouling and tennis serve data come after the data checks above have held for a while.
+

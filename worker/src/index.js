@@ -1,4 +1,5 @@
-import { SETUPS, gameSignals, tennisSignals, fightSignals, flowSignals, favStats, manage, netCents, summarize, whaleGrades, whaleSplit, cents } from './brain.js';
+import { SETUPS, REPORT, SAMPLE_TOL, gameSignals, tennisSignals, fightSignals, flowSignals, favStats, manage, netCents, summarize, whaleGrades, whaleSplit, cents } from './brain.js';
+import core from '../../assets/core.js';
 // Court Edge logger (Cloudflare Worker).
 // Every minute: read the app's own endpoints, store a price and score snapshot for each tennis match
 // in play and each NBA or NFL game near its start, record new big whale adds and injury report
@@ -24,14 +25,26 @@ const SCHEMA = [
   'CREATE INDEX IF NOT EXISTS signals_status ON signals (status)',
   'CREATE INDEX IF NOT EXISTS signals_t ON signals (t)',
   'CREATE INDEX IF NOT EXISTS alerts_t ON alerts (t)',
+  // The outbox. A phone alert is written here in the same transaction as the thing that caused it, then sent, and sent
+  // again if the push service was briefly unreachable. note is the text for one phone's own alert; NULL means "wake this
+  // phone, the shared notes are waiting". done: when it was delivered, or a negative number when it was given up on.
+  'CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, endpoint TEXT, note TEXT, t INTEGER, tries INTEGER DEFAULT 0, next INTEGER, done INTEGER, got INTEGER)',
+  'CREATE INDEX IF NOT EXISTS jobs_done ON jobs (done, next)',
+  'CREATE INDEX IF NOT EXISTS jobs_endpoint ON jobs (endpoint, t)',
+];
+// Columns added after the first release. Each is tried once per start; "already there" is the normal answer.
+const MIGRATIONS = [
+  'ALTER TABLE inj ADD COLUMN big INTEGER DEFAULT 0', 'ALTER TABLE subs ADD COLUMN tested INTEGER', 'ALTER TABLE signals ADD COLUMN verified INTEGER', 'ALTER TABLE sent ADD COLUMN amt REAL',
+  // which market each side of a game row is, and when the app built the row: the two sides can swap places between polls
+  'ALTER TABLE gsnaps ADD COLUMN a_ticker TEXT', 'ALTER TABLE gsnaps ADD COLUMN b_ticker TEXT', 'ALTER TABLE gsnaps ADD COLUMN src INTEGER',
+  // when each sample was really observed, which samples nobody observed in time, and when the trade was last looked at
+  'ALTER TABLE signals ADD COLUMN m5_t INTEGER', 'ALTER TABLE signals ADD COLUMN m15_t INTEGER', 'ALTER TABLE signals ADD COLUMN miss TEXT', 'ALTER TABLE signals ADD COLUMN seen INTEGER',
+  'ALTER TABLE rules ADD COLUMN checked INTEGER',
 ];
 let ready = false;
 async function ensure(env) {
   if (ready) return; await env.DB.batch(SCHEMA.map((q) => env.DB.prepare(q)));
-  try { await env.DB.prepare('ALTER TABLE inj ADD COLUMN big INTEGER DEFAULT 0').run(); } catch (e) { /* already there */ }
-  try { await env.DB.prepare('ALTER TABLE subs ADD COLUMN tested INTEGER').run(); } catch (e) { /* already there */ }
-  try { await env.DB.prepare('ALTER TABLE signals ADD COLUMN verified INTEGER').run(); } catch (e) { /* already there */ }
-  try { await env.DB.prepare('ALTER TABLE sent ADD COLUMN amt REAL').run(); } catch (e) { /* already there */ }
+  for (const q of MIGRATIONS) { try { await env.DB.prepare(q).run(); } catch (e) { /* already there */ } }
   ready = true;
 }
 
@@ -58,7 +71,7 @@ async function push(env, endpoint, keys) {
   const unsigned = enc({ typ: 'JWT', alg: 'ES256' }) + '.' + enc({ aud, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: env.APP_URL });
   const key = await crypto.subtle.importKey('jwk', keys.priv, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(unsigned));
-  const r = await fetch(endpoint, { method: 'POST', headers: { TTL: '3600', Urgency: 'high', Authorization: 'vapid t=' + unsigned + '.' + b64u(sig) + ', k=' + keys.pub } });
+  const r = await fetch(endpoint, Object.assign({ method: 'POST', headers: { TTL: '3600', Urgency: 'high', Authorization: 'vapid t=' + unsigned + '.' + b64u(sig) + ', k=' + keys.pub } }, within(8000)));
   return r.status;
 }
 
@@ -72,43 +85,96 @@ async function tellOne(env, ep, n) {
 }
 const KALSHI = 'https://api.elections.kalshi.com/trade-api/v2';
 const MAX_RULES = 30; // open price alerts per phone
-// Personal price alerts: "tell me when this side's bid reaches 80c". Checked once a minute against Kalshi's own quote.
-async function checkRules(env, now) {
-  const open = ((await env.DB.prepare('SELECT * FROM rules WHERE fired IS NULL LIMIT 400').all()).results) || [];
-  if (!open.length) return { open: 0, fired: 0 };
-  const tickers = [...new Set(open.map((r) => r.ticker))]; const px = {}; let error = null;
+const RULE_TICKERS = 120; // markets priced per run: three Kalshi requests. More rules than that take turns.
+const qn = (x) => { const v = Number(x); return x !== null && x !== undefined && x !== '' && Number.isFinite(v) ? v : null; };
+// Kalshi's own quote for a list of markets, asked for directly. Returns the markets that answered and the tickers whose
+// request failed, so "no answer" is never mistaken for "no price". at is when we received it.
+async function kalshiQuotes(tickers, now) {
+  const got = new Map(); const failed = new Set();
   for (let k = 0; k < tickers.length; k += 40) {
-    try { const r = await fetch(KALSHI + '/markets?limit=200&tickers=' + tickers.slice(k, k + 40).join(','), { headers: { Accept: 'application/json' } }); if (!r.ok) throw new Error('Kalshi ' + r.status); for (const m of (await r.json()).markets || []) px[m.ticker] = m; }
-    catch (e) { error = String(e && e.message); }
+    const part = tickers.slice(k, k + 40);
+    try {
+      const r = await fetch(KALSHI + '/markets?limit=200&tickers=' + part.join(','), Object.assign({ headers: { Accept: 'application/json' } }, within(6000))); if (!r.ok) throw new Error('Kalshi ' + r.status);
+      for (const m of (await r.json()).markets || []) {
+        const bid = qn(m.yes_bid_dollars); const ask = qn(m.yes_ask_dollars); const res = String(m.result || '').toLowerCase();
+        got.set(m.ticker, { bid: bid !== null && bid > 0 ? bid : null, ask: ask !== null && ask > 0 && ask < 1 ? ask : null, size: bid !== null && bid > 0 ? qn(m.yes_bid_size_fp) : null, at: now, status: m.status,
+          result: res === 'yes' || res === 'no' ? res : res === 'scalar' && qn(m.settlement_value_dollars) !== null ? 'scalar' : null, settle: qn(m.settlement_value_dollars) });
+      }
+    } catch (e) { for (const t of part) failed.add(t); }
   }
-  let fired = 0;
-  for (const r of open) {
-    const m = px[r.ticker]; const done = (v) => env.DB.prepare('UPDATE rules SET fired = ? WHERE id = ?').bind(v, r.id).run();
-    if (now - r.created > 4 * 86400) { await done(-1); continue; } // stale: dropped quietly
-    if (!m) continue;
-    if (m.status !== 'active' && m.status !== 'open') { await done(-1); continue; } // market closed before the price was reached
-    const bid = Number(m.yes_bid_dollars); const ask = Number(m.yes_ask_dollars);
-    const quoted = ask > 0 && ask < 1; // an empty book is not a price
-    const hit = r.op === 'bid>=' ? bid >= r.price - 1e-9 : r.op === 'bid<=' ? quoted && bid <= r.price + 1e-9 : ask > 0 && ask <= r.price + 1e-9;
-    if (!hit) continue;
-    await done(now); fired++;
-    await tellOne(env, r.endpoint, { id: 'r-' + r.id + '-' + now, t: now, kind: 'price', url: r.url || '/#alerts', title: r.title, body: 'Now ' + Math.round(bid * 100) + '¢ bid, ' + Math.round(ask * 100) + '¢ ask on Kalshi. Checked once a minute, so the price may have moved.' });
+  return { got, failed };
+}
+// Does this quote meet the rule? A sell-price rule needs a bid that can really be sold into; a buy-price rule needs a real ask.
+export function ruleHit(op, price, q, now) {
+  if (op === 'ask<=') { const b = core.buyable(q, now, SAMPLE_TOL); return b.ok && b.ask <= price + 1e-9; }
+  const s = core.sellable(q, now, SAMPLE_TOL); if (!s.ok) return false; // no bid, an empty bid, a crossed or an old quote is not a price
+  return op === 'bid>=' ? s.bid >= price - 1e-9 : op === 'bid<=' ? s.bid <= price + 1e-9 : false;
+}
+// Personal price alerts: "tell me when this side's bid reaches 80c". Checked against Kalshi's own quote.
+// Every open rule gets its turn: the least recently checked go first (then by id, so the order is stable), and a rule
+// is only marked checked when its market's quote actually came back. With more markets than one run can price, the rest
+// wait a minute; `oldest` in the result says how long the longest-waiting rule has gone unchecked.
+async function checkRules(env, now) {
+  const total = ((await env.DB.prepare('SELECT COUNT(*) n FROM rules WHERE fired IS NULL').first()) || {}).n || 0;
+  if (!total) return { open: 0, checked: 0, fired: 0, oldest: 0 };
+  const rows = ((await env.DB.prepare('SELECT * FROM rules WHERE fired IS NULL ORDER BY COALESCE(checked, 0), id LIMIT 900').all()).results) || [];
+  const tickers = []; const want = new Set(); const stmts = []; let fired = 0; let checked = 0;
+  const live = [];
+  for (const r of rows) {
+    if (now - r.created > 4 * 86400) { stmts.push(env.DB.prepare('UPDATE rules SET fired = -1 WHERE id = ? AND fired IS NULL').bind(r.id)); continue; } // stale: dropped quietly
+    if (!want.has(r.ticker)) { if (tickers.length >= RULE_TICKERS) continue; want.add(r.ticker); tickers.push(r.ticker); }
+    live.push(r);
   }
-  return { open: open.length, fired, error };
+  const { got, failed } = await kalshiQuotes(tickers, now); const done = [];
+  for (const r of live) {
+    if (failed.has(r.ticker)) continue; // Kalshi did not answer for this market: try again next minute, and do not count it as checked
+    done.push(r.id); checked++;
+    const m = got.get(r.ticker); if (!m) continue;
+    if (m.status !== 'active' && m.status !== 'open') { stmts.push(env.DB.prepare('UPDATE rules SET fired = -1 WHERE id = ? AND fired IS NULL').bind(r.id)); continue; } // market closed before the price was reached
+    if (!ruleHit(r.op, r.price, m, now)) continue;
+    fired++;
+    const note = { id: 'r-' + r.id + '-' + now, t: now, kind: 'price', mine: true, url: r.url || '/#alerts', title: r.title, body: 'Now ' + (m.bid !== null ? Math.round(m.bid * 100) + '¢ bid' : 'no bid') + ', ' + (m.ask !== null ? Math.round(m.ask * 100) + '¢ ask' : 'no ask') + ' on Kalshi. Checked about once a minute, so the price may have moved.' };
+    // the rule is marked reached and its alert is queued in one step: neither can happen without the other
+    stmts.push(env.DB.prepare('UPDATE rules SET fired = ? WHERE id = ? AND fired IS NULL').bind(now, r.id));
+    stmts.push(env.DB.prepare('INSERT OR IGNORE INTO jobs (id, endpoint, note, t, tries, next) VALUES (?,?,?,?,0,?)').bind('r:' + r.id + ':' + now, r.endpoint, JSON.stringify(note), now, now));
+  }
+  for (let k = 0; k < done.length; k += 90) stmts.push(env.DB.prepare('UPDATE rules SET checked = ? WHERE id IN (' + done.slice(k, k + 90).map(() => '?').join(',') + ')').bind(now, ...done.slice(k, k + 90)));
+  for (let k = 0; k < stmts.length; k += 50) await env.DB.batch(stmts.slice(k, k + 50));
+  const old = await env.DB.prepare('SELECT MIN(COALESCE(checked, created)) t FROM rules WHERE fired IS NULL').first();
+  return { open: total, checked, fired, oldest: old && old.t ? Math.max(0, now - old.t) : 0, error: failed.size ? 'Kalshi did not answer for ' + failed.size + ' markets' : null };
 }
 
-async function pushAll(env) {
-  const keys = await vapid(env);
-  const { results } = await env.DB.prepare('SELECT endpoint FROM subs').all();
-  let ok = 0; const statuses = [];
-  for (const s of results || []) {
-    let st = 0; try { st = await push(env, s.endpoint, keys); } catch (e) { st = -1; }
-    statuses.push(st);
-    if (st >= 200 && st < 300) ok++;
-    else if (st === 404 || st === 410) await env.DB.prepare('DELETE FROM subs WHERE endpoint = ?').bind(s.endpoint).run();
-    else await env.DB.prepare('UPDATE subs SET fails = fails + 1 WHERE endpoint = ?').bind(s.endpoint).run();
+// Queue a wake-up for every phone: the shared notes are waiting for it.
+async function wakeAll(env, now) {
+  const subs = ((await env.DB.prepare('SELECT endpoint FROM subs').all()).results) || []; const stmts = [];
+  for (const s of subs) stmts.push(env.DB.prepare('INSERT OR IGNORE INTO jobs (id, endpoint, note, t, tries, next) VALUES (?,?,NULL,?,0,?)').bind('w:' + now + ':' + (await sha(s.endpoint)), s.endpoint, now, now));
+  for (let k = 0; k < stmts.length; k += 50) await env.DB.batch(stmts.slice(k, k + 50));
+  return subs.length;
+}
+const GIVE_UP = 1800; // a wake-up that cannot be delivered for half an hour is dropped
+// Send what is queued. One push per phone however many alerts are waiting for it, since the push carries no text.
+// A push service that is briefly unreachable is tried again, a little later each time. A phone that is gone is removed.
+async function deliver(env, now) {
+  const rows = ((await env.DB.prepare('SELECT id, endpoint, t, tries FROM jobs WHERE done IS NULL AND next <= ? ORDER BY t LIMIT 200').bind(now).all()).results) || [];
+  if (!rows.length) return null;
+  const by = new Map(); for (const r of rows) { if (!by.has(r.endpoint)) by.set(r.endpoint, []); by.get(r.endpoint).push(r); }
+  const keys = await vapid(env); let ok = 0; let retry = 0; const statuses = []; const stmts = [];
+  const mark = (ids, sql, ...args) => { for (let k = 0; k < ids.length; k += 90) stmts.push(env.DB.prepare(sql + ' WHERE id IN (' + ids.slice(k, k + 90).map(() => '?').join(',') + ')').bind(...args, ...ids.slice(k, k + 90))); };
+  for (const [ep, jobs] of by) {
+    let st = 0; try { st = await push(env, ep, keys); } catch (e) { st = -1; }
+    statuses.push(st); const ids = jobs.map((j) => j.id);
+    if (st >= 200 && st < 300) { ok++; mark(ids, 'UPDATE jobs SET done = ?', now); }
+    else if (st === 404 || st === 410) { stmts.push(env.DB.prepare('DELETE FROM subs WHERE endpoint = ?').bind(ep)); mark(ids, 'UPDATE jobs SET done = -1'); }
+    else { // a failure that may pass: back off 1, 2, 4, 8 minutes, and stop after half an hour
+      stmts.push(env.DB.prepare('UPDATE subs SET fails = fails + 1 WHERE endpoint = ?').bind(ep));
+      const dead = jobs.filter((j) => now - j.t > GIVE_UP).map((j) => j.id); const alive = jobs.filter((j) => now - j.t <= GIVE_UP);
+      if (dead.length) mark(dead, 'UPDATE jobs SET done = -2');
+      for (const j of alive) { retry++; stmts.push(env.DB.prepare('UPDATE jobs SET tries = tries + 1, next = ? WHERE id = ?').bind(now + Math.min(480, 60 * Math.pow(2, j.tries || 0)), j.id)); }
+    }
   }
-  return { phones: (results || []).length, delivered: ok, statuses };
+  stmts.push(env.DB.prepare('DELETE FROM jobs WHERE t < ?').bind(now - 2 * 86400)); // the outbox is not an archive
+  for (let k = 0; k < stmts.length; k += 50) await env.DB.batch(stmts.slice(k, k + 50));
+  return { phones: by.size, delivered: ok, retry, statuses };
 }
 
 // Push services a phone or browser can hand us. Anything else is refused, so this cannot be used to make the logger call arbitrary addresses.
@@ -119,10 +185,21 @@ const sha = async (s) => b64u(await crypto.subtle.digest('SHA-256', new TextEnco
 const kUsd = (x) => '$' + (x >= 1e6 ? (x / 1e6).toFixed(1) + 'M' : Math.round(x / 1000) + 'k');
 const nul = (x) => (x === undefined || x === null || Number.isNaN(x) ? null : x);
 const HOT = ['Out', 'Doubtful', 'Questionable']; // statuses worth a phone alert
-const getJson = async (url) => { const r = await fetch(url, { headers: { Accept: 'application/json' } }); if (!r.ok) throw new Error(url.split('/api/')[1] + ' ' + r.status); return r.json(); };
+// No outside call may hold a run up: each one is given up on after a few seconds and counted as "did not answer".
+const within = (ms) => (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(ms) } : {});
+const getJson = async (url) => { const r = await fetch(url, Object.assign({ headers: { Accept: 'application/json' } }, within(20000))); if (!r.ok) throw new Error(url.split('/api/')[1] + ' ' + r.status); return r.json(); };
 
 const QUIET = { whale_add: 1, injury_news: 1, ufc_fav: 1, ufc_flow: 1, ufc_flow_hold: 1, nfl_flow: 1, nfl_flow_hold: 1 }; // record keeping, not trade ideas
 const COLS = ['id', 't', 'setup', 'lg', 'event', 'side', 'name', 'ticker', 'title', 'url', 'entry', 'target', 'deadline', 'model', 'why', 'ctx', 'status'];
+const OPEN_PER_RUN = 300; // open paper trades managed in one run
+const RESULT_ASKS = 120;  // markets whose result is asked for in one run (three Kalshi requests); with more, the window moves on each minute
+// A stored game row, turned so that its a and b are the same markets as the game's a and b now.
+// Rows from before tickers were stored are returned as they are.
+export function alignRow(row, g) {
+  if (!row || !g || !row.a_ticker || !g.at || row.a_ticker === g.at) return row;
+  if (row.a_ticker !== g.bt) return null; // a different market altogether: not this game's history
+  return Object.assign({}, row, { a_bid: row.b_bid, a_ask: row.b_ask, b_bid: row.a_bid, b_ask: row.a_ask, a_score: row.b_score, b_score: row.a_score, a_ticker: row.b_ticker, b_ticker: row.a_ticker, book_a: row.book_a === null || row.book_a === undefined ? null : Math.round((1 - row.book_a) * 1000) / 1000 });
+}
 async function runBrain(env, now, scan, sp, al, newAdds, news, notes) {
   const found = []; const games = (sp && sp.games) || []; const byEvent = new Map(games.map((g) => [g.event, g]));
   const matches = (scan && scan.matches) || []; const byMatch = new Map(matches.map((m) => [m.event, m]));
@@ -130,9 +207,14 @@ async function runBrain(env, now, scan, sp, al, newAdds, news, notes) {
   const live = games.filter((g) => g.state === 'live').slice(0, 40);
   if (live.length) {
     const evs = live.map((g) => g.event); const qs = evs.map(() => '?').join(',');
-    const pre = new Map((((await env.DB.prepare("SELECT event, a_bid, a_ask, MAX(t) t FROM gsnaps WHERE state = 'upcoming' AND event IN (" + qs + ') GROUP BY event').bind(...evs).all()).results) || []).map((r) => [r.event, r]));
+    // The pre-game price: the last two-sided quote logged before the game was in play, read for the market that is side a
+    // NOW. Stored rows remember which market each side was, because the two sides can swap places between polls.
+    const pre = new Map((((await env.DB.prepare("SELECT event, a_bid, a_ask, b_bid, b_ask, a_ticker, b_ticker, MAX(t) t FROM gsnaps WHERE state = 'upcoming' AND t >= ? AND a_bid > 0 AND a_ask > 0 AND a_ask < 1 AND a_bid <= a_ask AND event IN (" + qs + ') GROUP BY event').bind(now - 12 * 3600, ...evs).all()).results) || []).map((r) => [r.event, r]));
     const prev = new Map(); for (const r of ((await env.DB.prepare('SELECT * FROM gsnaps WHERE t >= ? AND t < ? AND event IN (' + qs + ') ORDER BY t DESC').bind(now - 150, now, ...evs).all()).results) || []) if (!prev.has(r.event)) prev.set(r.event, r);
-    for (const g of live) { const p = pre.get(g.event); const preA = p && p.a_bid !== null && p.a_ask !== null && p.a_ask > 0 ? (p.a_bid + p.a_ask) / 2 : null; found.push(...gameSignals(g, prev.get(g.event) || null, preA, now)); }
+    for (const g of live) {
+      const p = alignRow(pre.get(g.event) || null, g); const pg = p ? core.pregame([{ t: p.t, bid: p.a_bid, ask: p.a_ask }], g.start || null) : null;
+      found.push(...gameSignals(g, alignRow(prev.get(g.event) || null, g), pg ? pg.p : null, now));
+    }
   }
   for (const m of matches) found.push(...tennisSignals(m, now));
   // UFC: when a bout that was listed a few minutes ago is gone or decided, the next one on that card is up. Buy its favourite on paper, once.
@@ -162,32 +244,60 @@ async function runBrain(env, now, scan, sp, al, newAdds, news, notes) {
       const S = SETUPS[f.setup]; if (S && S.push) notes.push({ id: 's-' + f.id, t: now, kind: 'signal', url: f.url, title: f.name + ' ' + cents(f.entry) + ': ' + S.label, body: f.why + ' ' + S.basis + ' Opened as a paper trade.' });
     }
   }
-  // position controller: every open paper trade against this minute's quote
-  const open = ((await env.DB.prepare("SELECT * FROM signals WHERE status = 'open' ORDER BY t LIMIT 300").all()).results) || []; let closed = 0;
+  // position controller: every open paper trade against a quote for ITS market.
+  // More open trades than one run handles take turns, least recently looked at first, so none is left unmanaged.
+  const nOpen = ((await env.DB.prepare("SELECT COUNT(*) n FROM signals WHERE status = 'open'").first()) || {}).n || 0; const rotate = nOpen > OPEN_PER_RUN;
+  const open = ((await env.DB.prepare("SELECT * FROM signals WHERE status = 'open' ORDER BY " + (rotate ? 'COALESCE(seen, 0), t' : 't') + ' LIMIT ' + OPEN_PER_RUN).all()).results) || []; let closed = 0;
   for (const sg of open) { try { sg.ctx = sg.ctx ? JSON.parse(sg.ctx) : null; } catch (e) { sg.ctx = null; } }
   const wconds = [...new Set(open.filter((sg) => sg.setup === 'whale_add').map((sg) => (sg.ctx && sg.ctx.cond) || String(sg.event).split('|')[1]).filter((c) => /^0x/.test(String(c || ''))))];
   const pm = wconds.length ? await pmPrices(wconds) : new Map();
+  // Samples and timed exits fall due on their own clock, not on the app's polling pace (which drops to every ten minutes
+  // when nothing is in play). So any trade still waiting on a 5 or 15 minute sample, or with a deadline, gets Kalshi's
+  // quote for its own market asked for directly, every minute, whether or not the board was polled.
+  const timed = (sg) => sg.setup !== 'whale_add' && sg.ticker && (sg.deadline || now - sg.t <= 900 + SAMPLE_TOL + 60);
+  const dueT = [...new Set(open.filter(timed).map((sg) => sg.ticker))].slice(0, 80); const askedT = new Set(dueT);
+  const direct = await kalshiQuotes(dueT, now);
+  const boardAt = sp && Number.isFinite(Number(sp.t)) ? Number(sp.t) : now;
+  // First pass: the quote for each trade. Second pass: Kalshi's own result for the ones whose quote is gone or looks decided.
+  const work = [];
   for (const sg of open) {
     if (sg.t === now) continue; // opened this minute
     let q = null; let skip = false;
     if (sg.setup === 'whale_add') { // priced on the exact market and outcome it was opened on, whatever the wallet has done since
       const cond = (sg.ctx && sg.ctx.cond) || (/^0x/.test(String(sg.event).split('|')[1] || '') ? String(sg.event).split('|')[1] : null);
-      if (!pm) skip = true; else { const px = cond && pm.get(cond) ? pm.get(cond)[String((sg.ctx && sg.ctx.outcome) || sg.side).toLowerCase()] : undefined; if (typeof px === 'number' && Number.isFinite(px)) q = { bid: px, ask: px }; }
+      if (!pm) skip = true; else { const mk = cond ? pm.get(cond) : null; const px = mk ? mk[String((sg.ctx && sg.ctx.outcome) || sg.side).toLowerCase()] : undefined;
+        // A closed market priced at exactly 0 or 1 has resolved: that is its result, not a missing bid.
+        if (typeof px === 'number' && Number.isFinite(px)) q = mk['\u0000closed'] && (px <= 0.001 || px >= 0.999) ? { bid: null, ask: null, at: now, result: 'scalar', settle: px >= 0.999 ? 1 : 0 } : { bid: px, ask: px, at: now }; }
+    } else {
+      // The board row, read by market ticker. A stored 'a' or 'b' is only trusted for old trades that have no ticker.
+      const tennis = sg.lg === 'tennis'; const have = tennis ? !!(scan && scan.matches) : !!(sp && sp.games); const row = have ? (tennis ? byMatch.get(sg.event) : byEvent.get(sg.event)) : null;
+      const k = row ? (sg.ticker ? core.sideOf(row, sg.ticker) : sg.side) : null;
+      if (row && k && tennis) q = { bid: row[k].bid, ask: row[k].ask, size: row[k].bidSize, at: boardAt, state: row.state, sets: row.pm && row.pm.sets ? row.pm.sets.length : null };
+      else if (row && k) { const o = k === 'a' ? 'b' : 'a'; q = { bid: row[k + 'b'], ask: row[k + 'a'], at: boardAt, state: row.state, behind: row['s' + k] === null || row['s' + k] === undefined || row['s' + o] === null || row['s' + o] === undefined ? null : row['s' + o] - row['s' + k] }; }
+      const d = sg.ticker ? direct.got.get(sg.ticker) : null;
+      if (d) q = Object.assign(q || {}, { bid: d.bid, ask: d.ask, size: d.size, at: d.at }, d.result ? { result: d.result, settle: d.settle } : {}); // Kalshi's own answer, a few seconds old, beats the board's copy
+      else if (!q && !(have || (sg.ticker && askedT.has(sg.ticker) && !direct.failed.has(sg.ticker)))) skip = true; // nobody was asked about this market this minute, or Kalshi did not answer
     }
-    else if (sg.lg === 'tennis') { if (!scan || !scan.matches) skip = true; else { const m = byMatch.get(sg.event); if (m) q = { bid: m[sg.side].bid, ask: m[sg.side].ask, state: m.state, sets: m.pm && m.pm.sets ? m.pm.sets.length : null }; } }
-    else if (!sp || !sp.games) skip = true;
-    else { const g = byEvent.get(sg.event); if (g) q = { bid: sg.side === 'a' ? g.ab : g.bb, ask: sg.side === 'a' ? g.aa : g.ba, state: g.state, behind: g.sa === null || g.sa === undefined || g.sb === null || g.sb === undefined ? null : (sg.side === 'a' ? g.sb - g.sa : g.sa - g.sb) }; }
-    if (skip) continue; // that feed did not answer this minute: leave the trade as it is
-    // A Kalshi trade is settled only on Kalshi's own result. Ask for it when the quote is gone or looks decided.
-    if (sg.setup !== 'whale_add' && sg.ticker && (!q || q.state === 'closing' || q.bid >= 0.97 || (q.ask > 0 && q.ask <= 0.03) || (q.bid === null && q.ask === null))) {
-      const res = await kalshiResult(sg.ticker); if (res) q = Object.assign(q || { bid: null, ask: null }, typeof res === 'string' ? { result: res } : { result: 'scalar', settle: res.scalar });
-    }
+    if (skip) continue; // no source answered for this trade this minute: leave it exactly as it is
+    const none = (x) => x === null || x === undefined;
+    const want = sg.setup !== 'whale_add' && sg.ticker && !(q && q.result) && (!q || q.state === 'closing' || q.bid >= 0.97 || (q.ask > 0 && q.ask <= 0.03) || (none(q.bid) && none(q.ask)));
+    work.push({ sg, q, want });
+  }
+  // A Kalshi trade is settled only on Kalshi's own result. Results are asked for in batches, and when there are more
+  // waiting than one run asks about, the window moves on each minute so every trade is reached.
+  const needR = [...new Set(work.filter((w) => w.want).map((w) => w.sg.ticker))]; const off = needR.length > RESULT_ASKS ? (Math.floor(now / 60) * RESULT_ASKS) % needR.length : 0;
+  const results = await kalshiQuotes(needR.slice(off, off + RESULT_ASKS).concat(needR.slice(0, Math.max(0, off + RESULT_ASKS - needR.length))), now);
+  for (const { sg, want, q: q0 } of work) {
+    let q = q0; const r = want ? results.got.get(sg.ticker) : null;
+    if (r && r.result) q = Object.assign(q || { bid: null, ask: null }, { result: r.result, settle: r.settle });
     const up = manage(sg, q, now); if (up.status === 'settled') up.verified = 1; const keys = Object.keys(up); if (!keys.length) continue;
     await env.DB.prepare('UPDATE signals SET ' + keys.map((k) => k + ' = ?').join(', ') + ' WHERE id = ?').bind(...keys.map((k) => nul(up[k])), sg.id).run();
     if (up.status) { closed++; const S = SETUPS[sg.setup];
-      const how = { target: ' reached the target, ' + cents(up.exit || 0), invalid: ': plan cancelled, out at ' + cents(up.exit || 0), deadline: ': time is up, out at ' + cents(up.exit || 0), settled: up.exit === 1 ? ' won' : ' lost' }[up.status];
+      const how = { target: ' reached the target, ' + cents(up.exit || 0), invalid: ': plan cancelled, out at ' + cents(up.exit || 0), deadline: ': time is up, out at ' + cents(up.exit || 0), settled: up.exit === 1 ? ' won' : up.exit === 0 ? ' lost' : ' settled at ' + cents(up.exit || 0) }[up.status];
       if (S && S.push && how) notes.push({ id: 'x-' + sg.id, t: now, kind: 'signal', url: sg.url || '/#alerts', title: sg.name + how, body: S.label + '. Paper trade from ' + cents(sg.entry) + (up.net !== null ? ', ' + (up.net >= 0 ? '+' : '') + up.net + '¢ a contract after fees.' : '.') }); }
   }
+  if (rotate) for (let k = 0; k < open.length; k += 90) await env.DB.prepare('UPDATE signals SET seen = ? WHERE id IN (' + open.slice(k, k + 90).map(() => '?').join(',') + ')').bind(now, ...open.slice(k, k + 90).map((x) => x.id)).run();
+  const oldest = rotate ? await env.DB.prepare("SELECT MIN(COALESCE(seen, t)) t FROM signals WHERE status = 'open'").first() : null;
   // Results recorded before settlement was tied to the exchange: check a few each minute and correct or reopen them.
   const old = ((await env.DB.prepare("SELECT * FROM signals WHERE status = 'settled' AND verified IS NULL AND setup != 'whale_add' AND ticker IS NOT NULL LIMIT 4").all()).results) || []; let fixed = 0;
   for (const sg of old) {
@@ -195,11 +305,11 @@ async function runBrain(env, now, scan, sp, al, newAdds, news, notes) {
     if (res) { const exit = res === 'yes' ? 1 : res === 'no' ? 0 : res.scalar; await env.DB.prepare('UPDATE signals SET exit = ?, net = ?, verified = 1 WHERE id = ?').bind(exit, netCents(sg, 'settled', exit), sg.id).run(); }
     else await env.DB.prepare("UPDATE signals SET status = 'open', exit = NULL, exit_t = NULL, net = NULL WHERE id = ?").bind(sg.id).run(); // not decided yet: it was closed too early
   }
-  return { found: found.length, opened, open: open.length, closed, rechecked: fixed };
+  return { found: found.length, opened, open: nOpen, closed, rechecked: fixed, unmanaged: oldest && oldest.t ? Math.max(0, now - oldest.t) : 0 };
 }
 // Kalshi's confirmed result for one market: 'yes', 'no', or null while it is undecided or unreachable.
 async function kalshiResult(ticker) {
-  const r = await fetch('https://api.elections.kalshi.com/trade-api/v2/markets/' + encodeURIComponent(ticker), { headers: { Accept: 'application/json' } }).then((x) => (x.ok ? x.json() : null)).catch(() => null);
+  const r = await fetch('https://api.elections.kalshi.com/trade-api/v2/markets/' + encodeURIComponent(ticker), Object.assign({ headers: { Accept: 'application/json' } }, within(6000))).then((x) => (x.ok ? x.json() : null)).catch(() => null);
   const m = r && r.market ? r.market : null; const res = m ? String(m.result || '').toLowerCase() : '';
   if (res === 'scalar' && m.settlement_value_dollars !== undefined && m.settlement_value_dollars !== null && Number.isFinite(Number(m.settlement_value_dollars))) return { scalar: Number(m.settlement_value_dollars) }; // draw or no contest
   return res === 'yes' || res === 'no' ? res : null;
@@ -209,9 +319,9 @@ async function pmPrices(conds) {
   const out = new Map(); let ok = false;
   for (const tail of ['', '&closed=true']) {
     const need = conds.filter((c) => !out.has(c)).slice(0, 40); if (!need.length) break;
-    const r = await fetch('https://gamma-api.polymarket.com/markets?limit=100' + need.map((c) => '&condition_ids=' + encodeURIComponent(c)).join('') + tail, { headers: { Accept: 'application/json' } }).then((x) => (x.ok ? x.json() : null)).catch(() => null);
+    const r = await fetch('https://gamma-api.polymarket.com/markets?limit=100' + need.map((c) => '&condition_ids=' + encodeURIComponent(c)).join('') + tail, Object.assign({ headers: { Accept: 'application/json' } }, within(6000))).then((x) => (x.ok ? x.json() : null)).catch(() => null);
     if (!Array.isArray(r)) continue; ok = true;
-    for (const m of r) { try { const o = JSON.parse(m.outcomes); const p = JSON.parse(m.outcomePrices); const map = {}; o.forEach((name, i) => { map[String(name).toLowerCase()] = Number(p[i]); }); out.set(m.conditionId, map); } catch (e) { /* skip a malformed market */ } }
+    for (const m of r) { try { const o = JSON.parse(m.outcomes); const p = JSON.parse(m.outcomePrices); const map = {}; o.forEach((name, i) => { map[String(name).toLowerCase()] = Number(p[i]); }); map['\u0000closed'] = m.closed === true || tail !== '' ? 1 : 0; out.set(m.conditionId, map); } catch (e) { /* skip a malformed market */ } }
   }
   return ok ? out : null;
 }
@@ -296,7 +406,7 @@ async function tick(env) {
   if (first) notes.length = 0; // on the very first run everything looks new
   // 3) NBA and NFL: a price and score row per game near its start, and injury report changes for key players
   if (sp && sp.games) {
-    for (const g of sp.games) stmts.push(env.DB.prepare('INSERT INTO gsnaps (t, lg, event, state, a_bid, a_ask, b_bid, b_ask, a_score, b_score, period, clock, book_a) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(now, g.lg, g.event, g.state, nul(g.ab), nul(g.aa), nul(g.bb), nul(g.ba), nul(g.sa), nul(g.sb), nul(g.period), nul(g.clock), nul(g.book)));
+    for (const g of sp.games) stmts.push(env.DB.prepare('INSERT INTO gsnaps (t, lg, event, state, a_bid, a_ask, b_bid, b_ask, a_score, b_score, period, clock, book_a, a_ticker, b_ticker, src) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(now, g.lg, g.event, g.state, nul(g.ab), nul(g.aa), nul(g.bb), nul(g.ba), nul(g.sa), nul(g.sb), nul(g.period), nul(g.clock), nul(g.book), nul(g.at), nul(g.bt), nul(sp.t)));
     note.games = sp.games.length;
     const firstInj = !(await kvGet(env, 'inj_started'));
     const known = new Map(((await env.DB.prepare('SELECT id, lg, team, name, tag, big FROM inj').all()).results || []).map((r) => [r.id, r]));
@@ -336,16 +446,21 @@ async function tick(env) {
   for (let k = 0; k < stmts.length; k += 50) await env.DB.batch(stmts.slice(k, k + 50));
   // 3b) the decision engine: open paper trades for new setups, and manage the ones already open
   try { note.signals = await runBrain(env, now, scan, sp, al, first ? [] : newAdds, news, notes); } catch (e) { note.brainError = String(e && e.message); }
-  // 4) tell the phone. The push itself is empty, so the text is left where the phone can fetch it.
-  if (notes.length) {
-    const old = JSON.parse((await kvGet(env, 'notes')) || '[]');
-    await kvSet(env, 'notes', JSON.stringify(notes.concat(old).slice(0, 12)));
-    note.push = await pushAll(env); note.told = notes.length;
-    // Keep the last 40 sends, so "did my phone get told, and did the push service accept it" can be answered afterwards.
-    try { const log = JSON.parse((await kvGet(env, 'pushlog')) || '[]'); log.unshift({ t: now, told: notes.length, titles: notes.slice(0, 3).map((n) => String(n.title || '').slice(0, 90)), phones: note.push.phones, delivered: note.push.delivered, statuses: note.push.statuses }); await kvSet(env, 'pushlog', JSON.stringify(log.slice(0, 40))); } catch (e) { /* a log, never a reason to fail the run */ }
-  }
-  // 5) each phone's own price alerts
+  // 4) each phone's own price alerts. A rule that is reached is marked and its alert queued in one transaction.
   try { note.rules = await checkRules(env, now); } catch (e) { note.rulesError = String(e && e.message); }
+  // 5) tell the phones. Evaluation is finished by now: nothing above waits on a push service. The push itself is empty,
+  //    so the text is left where the phone can fetch it, and a wake-up is queued for every phone.
+  if (notes.length) {
+    const old = JSON.parse((await kvGet(env, 'notes')) || '[]'); const seenIds = new Set(); const all = notes.concat(old).filter((n) => (seenIds.has(n.id) ? false : (seenIds.add(n.id), true))); // the same note is never listed twice
+    await kvSet(env, 'notes', JSON.stringify(all.slice(0, 12)));
+    await wakeAll(env, now); note.told = notes.length;
+  }
+  try { note.push = await deliver(env, now); } catch (e) { note.pushError = String(e && e.message); }
+  if (!note.push && notes.length) note.push = { phones: 0, delivered: 0, retry: 0, statuses: [] }; // something to say and nobody signed up
+  if (note.push) {
+    // Keep the last 40 sends, so "did my phone get told, and did the push service accept it" can be answered afterwards.
+    try { const log = JSON.parse((await kvGet(env, 'pushlog')) || '[]'); log.unshift({ t: now, told: notes.length, titles: notes.slice(0, 3).map((n) => String(n.title || '').slice(0, 90)), phones: note.push.phones, delivered: note.push.delivered, retry: note.push.retry, statuses: note.push.statuses }); await kvSet(env, 'pushlog', JSON.stringify(log.slice(0, 40))); } catch (e) { /* a log, never a reason to fail the run */ }
+  }
   await kvSet(env, 'last', JSON.stringify(note));
   return note;
 }
@@ -368,7 +483,8 @@ export default {
           env.DB.prepare('SELECT COUNT(*) n FROM snaps WHERE t >= ?').bind(day).first(), env.DB.prepare('SELECT COUNT(*) n FROM alerts').first(), env.DB.prepare('SELECT MIN(t) t FROM snaps').first(),
           env.DB.prepare('SELECT COUNT(*) n FROM gsnaps').first(), env.DB.prepare('SELECT COUNT(*) n FROM injlog').first(), env.DB.prepare('SELECT COUNT(*) n FROM inj').first(),
         ]);
-        return json({ ok: true, now: Math.floor(Date.now() / 1000), last: last ? JSON.parse(last) : null, phones: subs.n, snapshots: snaps.n, snapshots24h: snaps24.n, alertsLogged: alerts.n, since: firstSnap ? firstSnap.t : null, gameSnapshots: gs.n, injuryChanges: il.n, injuriesTracked: tracked.n });
+        const queued = await env.DB.prepare('SELECT COUNT(*) n, MIN(t) t FROM jobs WHERE done IS NULL').first();
+        return json({ ok: true, now: Math.floor(Date.now() / 1000), model: REPORT.model, last: last ? JSON.parse(last) : null, queue: { waiting: queued ? queued.n : 0, oldest: queued && queued.t ? Math.floor(Date.now() / 1000) - queued.t : 0 }, phones: subs.n, snapshots: snaps.n, snapshots24h: snaps24.n, alertsLogged: alerts.n, since: firstSnap ? firstSnap.t : null, gameSnapshots: gs.n, injuryChanges: il.n, injuriesTracked: tracked.n });
       }
       if (url.pathname === '/subscribe' && req.method === 'POST') {
         const b = await req.json().catch(() => null); const ep = b && b.endpoint;
@@ -390,13 +506,22 @@ export default {
         return json({ phones: 1, delivered: st >= 200 && st < 300 ? 1 : 0, status: st });
       }
       if (url.pathname === '/latest') {
-        const now = Math.floor(Date.now() / 1000); const notes = JSON.parse((await kvGet(env, 'notes')) || '[]').filter((n) => now - n.t < 900 && n.kind !== 'test');
-        if (req.method === 'POST') { // a phone that sends its own push address also gets its own test note
+        // The shared notes of the last 15 minutes, and before them this phone's own alerts. Its own alerts come first so
+        // a busy minute of shared notes can never push one off the screen, and each is handed over once (again within a
+        // minute, in case the phone asked twice for the same wake-up) so a later wake-up does not show it a second time.
+        const now = Math.floor(Date.now() / 1000); const shared = JSON.parse((await kvGet(env, 'notes')) || '[]').filter((n) => now - n.t < 900 && n.kind !== 'test').sort((x, y) => y.t - x.t);
+        const own = [];
+        if (req.method === 'POST') { // a phone that sends its own push address also gets its own notes
           const b = await req.json().catch(() => null); const ep = b && b.endpoint;
-          if (typeof ep === 'string' && ep.length <= 1000) for (const n of JSON.parse((await kvGet(env, 'pn:' + (await sha(ep)))) || '[]')) if (now - n.t < 900) notes.push(n);
+          if (typeof ep === 'string' && ep.length <= 1000) {
+            for (const n of JSON.parse((await kvGet(env, 'pn:' + (await sha(ep)))) || '[]')) if (now - n.t < 900) own.push(Object.assign({ mine: true }, n));
+            const rows = ((await env.DB.prepare('SELECT id, note, got FROM jobs WHERE endpoint = ? AND note IS NOT NULL AND t >= ? AND (got IS NULL OR got >= ?) ORDER BY t DESC LIMIT 6').bind(ep, now - 3600, now - 60).all()).results) || []; const fresh = [];
+            for (const r of rows) { try { own.push(Object.assign({ mine: true }, JSON.parse(r.note))); if (!r.got) fresh.push(r.id); } catch (e) { /* skip a malformed note */ } }
+            if (fresh.length) await env.DB.prepare('UPDATE jobs SET got = ? WHERE id IN (' + fresh.map(() => '?').join(',') + ')').bind(now, ...fresh).run();
+          }
         }
-        notes.sort((x, y) => y.t - x.t);
-        return json({ now, notes });
+        own.sort((x, y) => y.t - x.t);
+        return json({ now, notes: own.concat(shared) });
       }
       if (url.pathname.startsWith('/rules') && req.method === 'POST') { // a phone's own price alerts; its push address is its key
         const b = await req.json().catch(() => null); const ep = b && b.endpoint; const now = Math.floor(Date.now() / 1000);
@@ -414,7 +539,7 @@ export default {
         const mine = await env.DB.prepare('SELECT COUNT(*) n FROM rules WHERE endpoint = ? AND fired IS NULL').bind(ep).first();
         if (mine.n >= MAX_RULES) return json({ error: 'You have ' + MAX_RULES + ' open alerts. Remove one first.' }, 429);
         const link = typeof b.url === 'string' && /^\/#m=[A-Za-z0-9%_-]{1,90}$/.test(b.url) ? b.url : '/#alerts';
-        await env.DB.prepare('INSERT INTO rules (id, endpoint, ticker, title, op, price, url, created, fired) VALUES (?,?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET price = excluded.price, op = excluded.op, title = excluded.title, fired = NULL, created = excluded.created')
+        await env.DB.prepare('INSERT INTO rules (id, endpoint, ticker, title, op, price, url, created, fired) VALUES (?,?,?,?,?,?,?,?,NULL) ON CONFLICT(id) DO UPDATE SET ticker = excluded.ticker, url = excluded.url, price = excluded.price, op = excluded.op, title = excluded.title, fired = NULL, created = excluded.created, checked = NULL') // an edited alert keeps its id; its market can change with it
           .bind(owner + ':' + cid, ep, b.ticker, String(b.title || 'Price alert').slice(0, 120), b.op, price, link, now).run();
         return json({ ok: true });
       }
@@ -431,9 +556,9 @@ export default {
           // The money tests split by when they fired (before the start, or which period), with the average price paid, so a win rate can be read against its price.
           const ph = {}; for (const r of rows) { if (!/_flow/.test(r.setup) || r.status === 'open' || r.status === 'void' || r.net === null) continue; let c = null; try { c = r.ctx ? JSON.parse(r.ctx) : null; } catch (e) { c = null; } const k = r.setup + '|' + (c && c.phase === 'pre' ? 'before start' : 'in play'); const o = ph[k] = ph[k] || { n: 0, won: 0, net: 0, entry: 0, events: {} }; o.n++; o.net += r.net; o.entry += r.entry; if (r.exit === 1) o.won++; o.events[r.event] = 1; }
           const phases = Object.keys(ph).sort().map((k) => ({ test: k, n: ph[k].n, games: Object.keys(ph[k].events).length, won: ph[k].won, avg: Math.round(ph[k].net / ph[k].n * 10) / 10, avgEntry: Math.round(ph[k].entry / ph[k].n * 100) / 100 }));
-          return json({ now: nowS, ran: ln ? ln.t : null, error: ln ? ln.brainError || null : null, summary: summarize(rows), phases, open: openBy, ufc: favStats(rows), whales: whaleGrades(rows), whaleSplit: whaleSplit(rows) });
+          return json({ now: nowS, ran: ln ? ln.t : null, error: ln ? ln.brainError || null : null, summary: summarize(rows), phases, open: openBy, ufc: favStats(rows), whales: whaleGrades(rows), whaleSplit: whaleSplit(rows), report: REPORT, window: { from: rows.length ? rows[rows.length - 1].t : null, to: rows.length ? rows[0].t : null, rows: rows.length } });
         }
-        return json({ now: Math.floor(Date.now() / 1000), ran: ln ? ln.t : null, error: ln ? ln.brainError || null : null, summary: summarize(rows), whales: whaleGrades(rows).slice(0, 20), ufc: favStats(rows), signals: rows.filter((r) => !QUIET[r.setup]).slice(0, 40), tracked: rows.filter((r) => QUIET[r.setup]).slice(0, 40) });
+        return json({ now: Math.floor(Date.now() / 1000), ran: ln ? ln.t : null, error: ln ? ln.brainError || null : null, summary: summarize(rows), report: REPORT, whales: whaleGrades(rows).slice(0, 20), ufc: favStats(rows), signals: rows.filter((r) => !QUIET[r.setup]).slice(0, 40), tracked: rows.filter((r) => QUIET[r.setup]).slice(0, 40) });
       }
       if (url.pathname === '/injuries') { const r = await env.DB.prepare('SELECT * FROM injlog ORDER BY t DESC LIMIT 200').all(); return json({ changes: r.results || [] }); }
       if (url.pathname === '/games') { // price and score history for one NBA or NFL game

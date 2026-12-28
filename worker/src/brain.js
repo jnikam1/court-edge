@@ -2,8 +2,13 @@
 // Each setup turns "something just happened in a game" into a plan: what to buy, where to sell, when to give up.
 // Every plan is opened as a paper trade and scored, so the record decides which setups are worth acting on.
 
+import core from '../../assets/core.js'; // the score model and the quote rules, shared with the page and the server
+
 export const SETUPS = {
-  nfl_dog_lead: { label: 'NFL underdog takes the lead', push: true, basis: 'Past games: 137 like this, 84% reached 80¢ before the end.' },
+  // Named for what it measures. It fires when the pre-game underdog's ask crosses 62¢, which usually means it has taken
+  // the lead but not always: it has fired with the side behind 7-10. The scoreboard lead at entry is kept on each trade
+  // (ctx.lead), so a true "takes the lead" rule can be scored from the record before anyone relies on it.
+  nfl_dog_lead: { label: 'NFL pre-game underdog crosses 62¢', push: true, basis: 'Past games: 137 like this, 84% reached 80¢ before the end.' },
   nba_recovery: { label: 'NBA favourite behind, priced under the score model', push: true, basis: 'New setup with no record yet. A plain "buy the favourite when it dips" lost in past games, so this one also needs the model to disagree with the price.' },
   half_dog: { label: 'Pre-game underdog level around halftime, held to the result', push: false, basis: 'From 2,194 past games: an NBA underdog priced 40 to 50¢ at halftime won 55% of 96 (+9¢ a contract), NFL 50% of 32. The edge was smaller in the more recent games, so this runs on paper until it has its own record.' },
   score_follow: { label: 'Price lagging a score change', push: false, basis: 'New setup with no record yet. Checked once a minute, so most lags are gone before it sees them.' },
@@ -17,43 +22,18 @@ export const SETUPS = {
   whale_add: { label: 'Big whale add', push: false, basis: 'Measures whether the price moves the whale\'s way after we see the add.' },
 };
 
-const SD = { nba: 12, nfl: 13.5 };   // spread of the final margin, in points
-const PLEN = { nba: 720, nfl: 900 }; // seconds in a period
 const r2 = (x) => Math.round(x * 100) / 100;
 const r3 = (x) => Math.round(x * 1000) / 1000;
 const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
 const mid = (b, a) => (num(b) !== null && num(a) !== null && a > 0 ? (b + a) / 2 : null);
 export const cents = (x) => Math.round(x * 100) + '¢';
 
-export function phi(x) { // normal CDF
-  const t = 1 / (1 + 0.2316419 * Math.abs(x)); const d = 0.3989423 * Math.exp(-x * x / 2);
-  const p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
-  return x > 0 ? 1 - p : p;
-}
-export function phiInv(p) { // inverse normal CDF (Acklam)
-  const a = [-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239];
-  const b = [-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572];
-  const c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783];
-  const d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416];
-  const lo = 0.02425; let q; let r;
-  if (p < lo) { q = Math.sqrt(-2 * Math.log(p)); return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); }
-  if (p > 1 - lo) { q = Math.sqrt(-2 * Math.log(1 - p)); return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); }
-  q = p - 0.5; r = q * q;
-  return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
-}
-
-// Share of the game still to play, from the period and the seconds left in it.
-export function fracLeft(lg, period, clock) {
-  const pl = PLEN[lg]; if (!pl || !num(period) || num(clock) === null) return null;
-  const left = period <= 4 ? (4 - period) * pl + clock : clock;
-  return Math.max(0.004, Math.min(1, left / (4 * pl)));
-}
-// Chance the away side (a) wins from here: the pre-game price sets how strong it is, the lead and clock do the rest.
-export function gameModel(lg, preA, leadA, period, clock) {
-  const f = fracLeft(lg, period, clock); if (f === null || num(preA) === null || num(leadA) === null) return null;
-  const sd = SD[lg]; const mu = sd * phiInv(Math.min(0.98, Math.max(0.02, preA)));
-  return r3(phi((leadA + mu * f) / (sd * Math.sqrt(f))));
-}
+export const MODEL_VERSION = core.MODEL_VERSION;
+export const phi = core.phi; export const phiInv = core.phiInv;
+// Share of the game still to play, and the chance the away side (a) wins from here. Both live in assets/core.js, the one
+// copy the page uses too, so the logger and the page can never disagree about the same score.
+export const fracLeft = core.fracLeft;
+export const gameModel = (lg, preA, leadA, period, clock) => core.winProb(lg, preA, leadA, period, clock);
 
 // g: this minute's row from the app. prev: the same game a minute ago (or null). preA: a's price just before the start.
 export function gameSignals(g, prev, preA, now) {
@@ -70,7 +50,7 @@ export function gameSignals(g, prev, preA, now) {
   if (g.lg === 'nfl' && pfav <= 0.62) {
     const s = S(dog); const p = P(dog);
     if (s.ask !== null && s.ask >= 0.62 && s.ask <= 0.72 && p && p.ask !== null && p.ask < 0.62) {
-      out.push(base('nfl_dog_lead', dog, { id: 'nfl_dog_lead|' + g.event, target: 0.8, deadline: null, why: s.name + ' were ' + cents(1 - pfav) + ' before the game and are now ' + cents(s.ask) + ' (' + score + '). Plan: sell at 80¢, otherwise hold to the end.' }));
+      out.push(base('nfl_dog_lead', dog, { id: 'nfl_dog_lead|' + g.event, target: 0.8, deadline: null, ctx: { lead: s.lead }, why: s.name + ' were ' + cents(1 - pfav) + ' before the game and are now ' + cents(s.ask) + ' (' + score + '). Plan: sell at 80¢, otherwise hold to the end.' }));
     }
   }
   // 2) NBA: a clear pre-game favourite is behind with plenty of game left, and the price is under what the score model says.
@@ -169,50 +149,94 @@ export function netCents(sig, status, exit) {
   return Math.round(((exit - sig.entry) * 100 - feeIn - feeOut) * 10) / 10;
 }
 
-// One open paper trade against this minute's quote. Returns what to store, and whether it is finished.
-// q: { bid, ask, state, behind, sets } or null when the market is not in the feed this minute.
+// How long after a sample or a deadline falls due a quote still counts as "the price at that time".
+export const SAMPLE_TOL = 90;
+// One open paper trade against a quote. Returns what to store, and whether it is finished.
+// q: { bid, ask, size, at, state, behind, sets, result, settle } or null when there is no quote. `at` is when the quote
+// was true, in seconds: the source's time when it gives one, otherwise when we received it.
+//
+// Three rules keep the record honest:
+//  1. A sale needs a real bid: above zero, with size behind it, not above the ask, and fresh. An ask with no bid is not
+//     a zero-cent sale, it is no sale.
+//  2. A 5 or 15 minute sample, and a timed exit, are taken only from a quote seen within SAMPLE_TOL seconds of when they
+//     fell due. A quote from minute 20 is never written down as the minute-15 price: the sample is marked missed instead,
+//     and a timed exit with no quote in its window ends as 'missed' with no result.
+//  3. A quote from after the deadline can never count as reaching the target.
+// The exchange's own result always wins, including a zero payout and a draw's fixed amount.
 export function manage(sig, q, now) {
-  const up = {}; const done = (status, exit) => Object.assign(up, { status, exit, exit_t: now, net: netCents(sig, status, exit) });
+  const up = {}; const done = (status, exit) => Object.assign(up, { status, exit, exit_t: now, net: exit === null ? null : netCents(sig, status, exit) });
   const age = now - sig.t; const ctx = sig.ctx || {};
   // A result only counts when the exchange has confirmed it. A 97¢ bid or a vanished quote proves nothing.
   if (q && (q.result === 'yes' || q.result === 'no')) return done('settled', q.result === 'yes' ? 1 : 0);
   if (q && q.result === 'scalar' && num(q.settle) !== null) return done('settled', q.settle); // a draw or no contest: the exchange pays a set amount, usually 50¢
-  if (!q || num(q.bid) === null && num(q.ask) === null) {
-    // No quote and no confirmed result: keep waiting. A timed trade that cannot be priced at its deadline is thrown out,
-    // not guessed, and a hold-to-result trade is thrown out only after three days without an answer.
-    if (sig.deadline ? now >= sig.deadline + 600 : age > 3 * 86400) return done('void', sig.entry);
-    return up;
+  const at = q && num(q.at) !== null ? q.at : now;
+  const sell = q ? core.sellable({ bid: q.bid, ask: q.ask, size: q.size, at }, now, SAMPLE_TOL) : { ok: false, why: 'missing' };
+  const miss = String(sig.miss || '').split(',').filter(Boolean); const addMiss = (k) => { if (miss.indexOf(k) < 0) { miss.push(k); up.miss = miss.join(','); } };
+  for (const [k, due] of [['m5', 300], ['m15', 900]]) {
+    if (num(sig[k]) !== null || miss.indexOf(k) >= 0) continue; const dueT = sig.t + due;
+    if (sell.ok && at >= dueT && at <= dueT + SAMPLE_TOL) { up[k] = sell.bid; up[k + '_t'] = at; }
+    else if (now > dueT + SAMPLE_TOL) addMiss(k); // nobody looked in time: say so, do not fill it in later
   }
-  const bid = num(q.bid) !== null ? q.bid : 0; const ask = num(q.ask);
-  if (num(sig.last) === null || Math.abs(bid - sig.last) >= 0.01) up.last = bid;
-  if (num(sig.hi) === null || bid > sig.hi) up.hi = bid;
-  if (num(sig.lo) === null || bid < sig.lo) up.lo = bid;
-  if (num(sig.m5) === null && age >= 300) up.m5 = bid;
-  if (num(sig.m15) === null && age >= 900) up.m15 = bid;
-  if (num(sig.target) !== null && bid >= sig.target - 1e-9) return done('target', sig.target);
-  if (ctx.maxBehind && num(q.behind) !== null && q.behind >= ctx.maxBehind) return done('invalid', bid);
-  if (ctx.sets && num(q.sets) !== null && q.sets > ctx.sets) return done('deadline', bid);
-  if (sig.deadline && now >= sig.deadline) return done('deadline', bid);
+  const inLife = !sig.deadline || at <= sig.deadline;
+  if (sell.ok) {
+    const bid = sell.bid;
+    if (num(sig.last) === null || Math.abs(bid - sig.last) >= 0.01) up.last = bid;
+    if (inLife) {
+      if (num(sig.hi) === null || bid > sig.hi) up.hi = bid;
+      if (num(sig.lo) === null || bid < sig.lo) up.lo = bid;
+      if (num(sig.target) !== null && bid >= sig.target - 1e-9) return done('target', sig.target);
+      if (ctx.maxBehind && num(q.behind) !== null && q.behind >= ctx.maxBehind) return done('invalid', bid);
+      if (ctx.sets && num(q.sets) !== null && q.sets > ctx.sets) return done('deadline', bid);
+    }
+    if (sig.deadline && at >= sig.deadline && at <= sig.deadline + SAMPLE_TOL) return done('deadline', bid);
+  }
+  if (sig.deadline && now > sig.deadline + SAMPLE_TOL) { // the exit window has closed without a price that could be sold into
+    addMiss('exit:' + (sell.ok ? 'late' : sell.why)); return done('missed', null);
+  }
+  // A hold-to-result trade with no quote and no confirmed result waits. It is thrown out only after three days without an answer.
+  if (!sig.deadline && (!q || (num(q.bid) === null && num(q.ask) === null)) && age > 3 * 86400) return done('void', null);
   return up;
 }
 
-// The scoreboard: how each setup has done on closed paper trades.
+// What the numbers on the scoreboard do and do not include. Shown with it, so nobody has to guess.
+export const REPORT = {
+  model: core.MODEL_VERSION,
+  fees: 'Kalshi paper trades are net of fees: 7% of p(1-p) a contract to buy, the same to sell at the market, a quarter of that for a resting sale at the target, nothing at settlement.',
+  whales: 'Whale figures are gross: the Polymarket price an hour after the add against the price when we saw it. No fee, spread or slippage is taken off, and we see the add up to five minutes after it happens.',
+  outcomes: 'target: sold at the plan\'s price. settled: held to the exchange\'s result. timeout: time ran out and it was sold at the bid. cancelled: the plan\'s own stop. missed: no sellable quote in the exit window, so no result. void: never priced. Missed and void trades are left out of every average.',
+};
+const SCORED = (r) => r.status !== 'open' && r.status !== 'void' && r.status !== 'missed' && num(r.net) !== null;
+// The scoreboard: how each setup has done on closed paper trades, with every kind of ending counted on its own.
 export function summarize(rows) {
+  const blank = (k) => ({ setup: k, open: 0, n: 0, won: 0, net: 0, m15: 0, m15n: 0, m5n: 0, from: null, to: null,
+    out: { target: 0, settledWon: 0, settledLost: 0, settledOther: 0, timeoutUp: 0, timeoutDown: 0, cancelled: 0, missed: 0, void: 0 }, samples: { m5Missed: 0, m15Missed: 0 } });
   const by = {};
   for (const r of rows) {
-    const s = by[r.setup] = by[r.setup] || { setup: r.setup, label: (SETUPS[r.setup] || {}).label || r.setup, basis: (SETUPS[r.setup] || {}).basis || '', open: 0, n: 0, target: 0, net: 0, m15: 0, m15n: 0 };
+    const s = by[r.setup] = by[r.setup] || blank(r.setup); const miss = String(r.miss || '');
+    if (/(^|,)m5(,|$)/.test(miss)) s.samples.m5Missed++; if (/(^|,)m15(,|$)/.test(miss)) s.samples.m15Missed++;
     if (r.status === 'open') { s.open++; continue; }
-    if (r.status === 'void' || num(r.net) === null) continue;
-    s.n++; s.net += r.net; if (r.status === 'target' || r.status === 'settled' && r.exit === 1) s.target++;
+    if (r.status === 'void') { s.out.void++; continue; }
+    if (r.status === 'missed') { s.out.missed++; continue; }
+    if (num(r.net) === null) continue;
+    s.n++; s.net += r.net; if (num(r.t) !== null) { s.from = s.from === null ? r.t : Math.min(s.from, r.t); const e = num(r.exit_t) !== null ? r.exit_t : r.t; s.to = s.to === null ? e : Math.max(s.to, e); }
+    if (r.status === 'target') { s.out.target++; s.won++; }
+    else if (r.status === 'settled') { if (r.exit === 1) { s.out.settledWon++; s.won++; } else if (r.exit === 0) s.out.settledLost++; else s.out.settledOther++; }
+    else if (r.status === 'invalid') s.out.cancelled++;
+    else if (r.net > 0) s.out.timeoutUp++; else s.out.timeoutDown++;
+    if (num(r.m5) !== null) s.m5n++;
     if (num(r.m15) !== null && num(r.entry) !== null) { s.m15 += (r.m15 - r.entry) * 100; s.m15n++; }
   }
-  return Object.keys(SETUPS).map((k) => by[k] || { setup: k, label: SETUPS[k].label, basis: SETUPS[k].basis, open: 0, n: 0, target: 0, net: 0, m15: 0, m15n: 0 })
-    .map((s) => ({ setup: s.setup, label: s.label, basis: s.basis, open: s.open, n: s.n, won: s.target, avg: s.n ? Math.round(s.net / s.n * 10) / 10 : null, total: Math.round(s.net * 10) / 10, m15: s.m15n ? Math.round(s.m15 / s.m15n * 10) / 10 : null }));
+  return Object.keys(SETUPS).map((k) => by[k] || blank(k)).map((s) => {
+    const S = SETUPS[s.setup] || {}; // "no record yet" stops being true the moment there is one
+    const basis = s.n ? String(S.basis || '').replace(/\s*New setup with no record yet\.\s*/g, ' ').trim() : S.basis || '';
+    return { setup: s.setup, label: S.label || s.setup, basis, open: s.open, n: s.n, won: s.won, avg: s.n ? Math.round(s.net / s.n * 10) / 10 : null, total: Math.round(s.net * 10) / 10,
+      m15: s.m15n ? Math.round(s.m15 / s.m15n * 10) / 10 : null, m15n: s.m15n, out: s.out, samples: s.samples, from: s.from, to: s.to };
+  });
 }
 
 // Whale grades: does the price move the whale's way in the hour after we see the add? Small samples are pulled toward that category's average.
 export function whaleGrades(rows) {
-  const closed = rows.filter((r) => r.setup === 'whale_add' && r.status !== 'open' && num(r.net) !== null);
+  const closed = rows.filter((r) => r.setup === 'whale_add' && SCORED(r)); // void and missed trades never count, here or in the split below
   const cat = {}; for (const r of closed) { const c = cat[r.lg] = cat[r.lg] || { n: 0, sum: 0 }; c.n++; c.sum += r.net; }
   const by = {}; for (const r of closed) { const k = r.name + '|' + r.lg; const w = by[k] = by[k] || { whale: r.name, cat: r.lg, n: 0, sum: 0 }; w.n++; w.sum += r.net; }
   const K = 10; // an add counts fully only after about ten of them
@@ -226,7 +250,7 @@ export function whaleGrades(rows) {
     if (c.mm) w.maker = c.mm;
   }
   return Object.values(by).map((w) => { const base = cat[w.cat].sum / cat[w.cat].n; return { whale: w.whale, cat: w.cat, n: w.n, avg: r1(w.sum / w.n), grade: r1((w.sum + K * base) / (w.n + K)),
-    m5: w.m5n ? r1(w.m5 / w.m5n) : null, m15: w.m15n ? r1(w.m15 / w.m15n) : null, effN: w.s2 ? r1(w.s1 * w.s1 / w.s2) : null, maker: w.maker || null }; })
+    m5: w.m5n ? r1(w.m5 / w.m5n) : null, m15: w.m15n ? r1(w.m15 / w.m15n) : null, gross: true, effN: w.s2 ? r1(w.s1 * w.s1 / w.s2) : null, maker: w.maker || null }; })
     .sort((x, y) => y.grade - x.grade);
 }
 
@@ -234,7 +258,7 @@ export function whaleGrades(rows) {
 export function whaleSplit(rows) {
   const out = {};
   for (const r of rows) {
-    if (r.setup !== 'whale_add' || r.status === 'open' || r.status === 'void' || num(r.net) === null) continue;
+    if (r.setup !== 'whale_add' || !SCORED(r)) continue;
     let c = {}; try { c = r.ctx ? (typeof r.ctx === 'string' ? JSON.parse(r.ctx) : r.ctx) : {}; } catch (e) { c = {}; }
     const k = c.mm === undefined ? 'before the label existed' : c.mm ? 'flagged: ' + c.mm : 'not flagged'; const o = out[k] = out[k] || { n: 0, net: 0, m15: 0, m15n: 0 };
     o.n++; o.net += r.net; if (num(r.m15) !== null && num(r.entry) !== null) { o.m15 += (r.m15 - r.entry) * 100; o.m15n++; }

@@ -1,0 +1,110 @@
+// Court Edge core: the few rules the page, the server and the logger must all apply the same way.
+// One file, loaded three ways: a script tag in the page (window.CourtCore), require() on the server, and an import in
+// the logger. If the score model or a quote rule changes, it changes here once and MODEL_VERSION moves with it.
+(function (root, factory) {
+  if (typeof module === 'object' && module.exports) module.exports = factory();
+  else root.CourtCore = factory();
+})(typeof self !== 'undefined' ? self : this, function () {
+  'use strict';
+  var MODEL_VERSION = 'score-2026-12-28';
+  var SD = { nba: 12, nfl: 13.5 };     // spread of the final margin, in points
+  var PLEN = { nba: 720, nfl: 900 };   // seconds in a regulation period
+  var PERIODS = 4;
+  var num = function (x) { return typeof x === 'number' && isFinite(x) ? x : null; };
+
+  function phi(x) { // normal distribution function
+    var t = 1 / (1 + 0.2316419 * Math.abs(x)); var d = 0.3989423 * Math.exp(-x * x / 2);
+    var p = d * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274))));
+    return x > 0 ? 1 - p : p;
+  }
+  function phiInv(p) { // its inverse (Acklam)
+    var a = [-39.69683028665376, 220.9460984245205, -275.9285104469687, 138.357751867269, -30.66479806614716, 2.506628277459239];
+    var b = [-54.47609879822406, 161.5858368580409, -155.6989798598866, 66.80131188771972, -13.28068155288572];
+    var c = [-0.007784894002430293, -0.3223964580411365, -2.400758277161838, -2.549732539343734, 4.374664141464968, 2.938163982698783];
+    var d = [0.007784695709041462, 0.3224671290700398, 2.445134137142996, 3.754408661907416];
+    var lo = 0.02425; var q; var r;
+    if (p < lo) { q = Math.sqrt(-2 * Math.log(p)); return (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); }
+    if (p > 1 - lo) { q = Math.sqrt(-2 * Math.log(1 - p)); return -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); }
+    q = p - 0.5; r = q * q;
+    return (((((a[0] * r + a[1]) * r + a[2]) * r + a[3]) * r + a[4]) * r + a[5]) * q / (((((b[0] * r + b[1]) * r + b[2]) * r + b[3]) * r + b[4]) * r + 1);
+  }
+
+  // Share of a regulation game still to play. In overtime the clock is all that is left, so the share is small but not zero.
+  function fracLeft(lg, period, clock) {
+    var pl = PLEN[lg]; if (!pl || !num(period) || period < 1 || num(clock) === null) return null;
+    var left = period <= PERIODS ? (PERIODS - period) * pl + clock : clock;
+    return Math.max(0.004, Math.min(1, left / (PERIODS * pl)));
+  }
+  // Chance that one side wins from here (Stern 1994): the score gap as a random walk around the pre-game expectation.
+  // pre: that side's pre-game chance. lead: its lead in points. It knows the score, the clock and the pre-game price.
+  // It does not know who has the ball. The better team keeps its edge in overtime, scaled to the time that is left:
+  // an 80% pre-game side level at the start of overtime is about 61% (NBA) or 63% (NFL), not a coin flip.
+  function winProb(lg, pre, lead, period, clock) {
+    var f = fracLeft(lg, period, clock); if (f === null || num(pre) === null || num(lead) === null) return null;
+    var sd = SD[lg]; var mu = sd * phiInv(Math.min(0.98, Math.max(0.02, pre)));
+    var p = phi((lead + mu * f) / (sd * Math.sqrt(f)));
+    return Math.round(Math.min(0.995, Math.max(0.005, p)) * 1000) / 1000;
+  }
+
+  // The pre-game price, strictly: the last two-sided, uncrossed quote seen at or before the start (a minute of grace for
+  // clocks), and no more than six hours before it. A price from after the start is never used, because by then it has
+  // the score in it. samples: [{ t, bid, ask }] oldest first, for ONE market. Returns { p, t } or null.
+  function pregame(samples, start, opts) {
+    var o = opts || {}; var grace = o.grace === undefined ? 60 : o.grace; var maxAge = o.maxAge === undefined ? 6 * 3600 : o.maxAge; var best = null;
+    for (var i = 0; i < (samples || []).length; i++) {
+      var s = samples[i]; if (!s || num(s.t) === null) continue;
+      if (num(start) !== null && (s.t > start + grace || s.t < start - maxAge)) continue;
+      var b = num(s.bid); var a = num(s.ask); var p = num(s.p);
+      if (p === null) { if (b === null || a === null || b <= 0 || a >= 1 || b > a || a - b > 0.1) continue; p = (b + a) / 2; }
+      if (p <= 0 || p >= 1) continue;
+      if (!best || s.t >= best.t) best = { p: Math.round(p * 1000) / 1000, t: s.t };
+    }
+    return best;
+  }
+
+  // Which side of a matchup a market ticker is, right now. The two sides can swap places between refreshes (the order
+  // comes from whichever score source answered), so nothing that is kept between refreshes may remember "a" or "b".
+  // m: { a: { ticker }, b: { ticker } } or a logger row { at, bt }. Returns 'a', 'b' or null.
+  function sideOf(m, ticker) {
+    if (!m || !ticker) return null;
+    var ta = m.a && typeof m.a === 'object' ? m.a.ticker : m.at; var tb = m.b && typeof m.b === 'object' ? m.b.ticker : m.bt;
+    return ta === ticker ? 'a' : tb === ticker ? 'b' : null;
+  }
+
+  // Can this quote be sold into, right now? q: { bid, ask, size, at }. now and at in the same unit (seconds).
+  // No bid, a bid with nothing behind it, a bid above the ask, or a quote older than maxAge is not a price.
+  function sellable(q, now, maxAge) {
+    if (!q) return { ok: false, why: 'missing' };
+    var bid = num(q.bid); var ask = num(q.ask); var size = num(q.size);
+    if (bid === null || bid <= 0) return { ok: false, why: 'no_bid' };
+    if (bid >= 1) return { ok: false, why: 'bad' };
+    if (size !== null && size <= 0) return { ok: false, why: 'empty' };
+    if (ask !== null && ask > 0 && bid > ask + 1e-9) return { ok: false, why: 'crossed' };
+    if (num(maxAge) !== null && num(now) !== null) { if (num(q.at) === null) return { ok: false, why: 'stale' }; if (now - q.at > maxAge) return { ok: false, why: 'stale' }; }
+    return { ok: true, bid: bid, why: null };
+  }
+  // The same for buying: an ask strictly between 0 and 1, not under the bid, and fresh.
+  function buyable(q, now, maxAge) {
+    if (!q) return { ok: false, why: 'missing' };
+    var bid = num(q.bid); var ask = num(q.ask);
+    if (ask === null || ask <= 0 || ask >= 1) return { ok: false, why: 'no_ask' };
+    if (bid !== null && bid > ask + 1e-9) return { ok: false, why: 'crossed' };
+    if (num(maxAge) !== null && num(now) !== null) { if (num(q.at) === null || now - q.at > maxAge) return { ok: false, why: 'stale' }; }
+    return { ok: true, ask: ask, why: null };
+  }
+
+  // Kalshi's fee for taking a price: 7% of p(1-p) per contract, rounded up to the cent for the whole order.
+  function takerFee(p, n) { return Math.ceil(0.07 * n * p * (1 - p) * 100 - 1e-9) / 100; }
+  function makerFee(p, n) { return Math.ceil(0.0175 * n * p * (1 - p) * 100 - 1e-9) / 100; }
+  // The most contracts a budget buys once the fee is counted. $50 at 27c is 176 contracts ($49.95 all in), not the
+  // 185 that $50 / 27c suggests, which would cost $52.51.
+  function contractsFor(stake, price, feeFn) {
+    if (!(stake > 0) || !(price > 0) || !(price < 1)) return 0;
+    var fee = feeFn || function () { return 0; }; var n = Math.floor(stake / price + 1e-9);
+    while (n > 0 && n * price + fee(price, n) > stake + 1e-9) n--;
+    return n;
+  }
+
+  return { MODEL_VERSION: MODEL_VERSION, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
+    sideOf: sideOf, sellable: sellable, buyable: buyable, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor };
+});

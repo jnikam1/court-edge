@@ -3,7 +3,7 @@ name: Deploy logger
 on:
   push:
     branches: [main]
-    paths: ['worker/**', '.github/workflows/deploy-logger.yml']
+    paths: ['worker/**', 'assets/core.js', '.github/workflows/deploy-logger.yml'] # core.js is bundled into the logger: the shared score model and quote rules
   workflow_dispatch:
 jobs:
   deploy:
