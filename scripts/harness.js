@@ -103,7 +103,10 @@ function page(opts) {
   vm.runInNewContext(fs.readFileSync(path.join(root, 'assets', 'app.js'), 'utf8'), ctx);
   P.document = document; P.view = view; P.location = location;
   // Wait until the page has gone quiet: no request on its way for several turns in a row.
-  P.drain = async () => { for (let quiet = 0, n = 0; quiet < 6 && n < 600; n++) { await turn(); quiet = P.busy ? 0 : quiet + 1; } };
+  // (Bounded by real time, not by a count of turns: a request to the logger hashes the phone's address on another
+  // thread, and several hundred turns can go by here before that comes back. A count of 600 sometimes ran out with a
+  // request still on its way, and the check that followed looked at the database a moment too early.)
+  P.drain = async () => { const t0 = performance.now(); for (let quiet = 0; quiet < 6 && performance.now() - t0 < 8000;) { await turn(); quiet = P.busy ? 0 : quiet + 1; } };
   P.go = async (hash) => { location.hash = hash; view.fire('hashchange'); await P.drain(); };
   P.wake = async () => { document.fire('visibilitychange'); await P.drain(); };              // the tab comes back to the front: everything on screen is refreshed
   P.button = (box, label) => box.all.find((e) => e.tagName === 'BUTTON' && (label instanceof RegExp ? label.test(e.textContent) : e.textContent === label)) || null;

@@ -119,7 +119,7 @@ export function fightSignals(g, now) {
   const k = mA >= 0.5 ? 'a' : 'b'; const ask = k === 'a' ? num(g.aa) : num(g.ba); const name = k === 'a' ? g.an : g.bn;
   if (ask === null || ask < 0.5 || ask >= 0.97) return [];
   return [{ id: 'ufc_fav|' + g.event, setup: 'ufc_fav', lg: 'ufc', event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event,
-    entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask, askSize: k === 'a' ? g.aq : g.bq }, model: null, target: null, deadline: exitBy('ufc_fav', now), t: now, ctx: { card: g.card || null }, why: name + ' is the favourite at ' + cents(ask) + ' as the bout before it ends. Held to the result.' }];
+    entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask, askSize: k === 'a' ? g.aq : g.bq }, model: null, target: null, deadline: exitBy('ufc_fav', now), t: now, ctx: Object.assign({ card: g.card || null }, core.feeMult(num(g.fm)) !== 1 ? { fm: core.feeMult(num(g.fm)) } : {}), why: name + ' is the favourite at ' + cents(ask) + ' as the bout before it ends. Held to the result.' }];
 }
 // UFC money test: at least $10k traded on a bout in the last 10 minutes with 70% or more of it on one fighter.
 // Opened once per fighter before the fight and once per round, two ways: sold after 15 minutes, and held to the result.
@@ -129,7 +129,7 @@ export function flowSignals(g, now) {
   const k = a >= b ? 'a' : 'b'; const share = Math.max(a, b) / tot; if (share < 0.7) return [];
   const ask = k === 'a' ? num(g.aa) : num(g.ba); if (ask === null || ask < 0.1 || ask > 0.9) return [];
   const name = k === 'a' ? g.an : g.bn; const phase = g.state === 'live' ? (nfl ? 'q' : 'r') + (g.period || 0) : 'pre';
-  const base = { lg: g.lg, event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event, entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask, askSize: k === 'a' ? g.aq : g.bq }, model: null, target: null, t: now, ctx: { card: g.card || null, share: r2(share), usd: Math.round(tot), phase },
+  const base = { lg: g.lg, event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event, entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask, askSize: k === 'a' ? g.aq : g.bq }, model: null, target: null, t: now, ctx: Object.assign({ card: g.card || null, share: r2(share), usd: Math.round(tot), phase }, core.feeMult(num(g.fm)) !== 1 ? { fm: core.feeMult(num(g.fm)) } : {}), // the series' own fee multiplier travels with the trade
     why: '$' + Math.round(Math.max(a, b) / 1000) + 'k of the $' + Math.round(tot / 1000) + 'k traded on Kalshi in the last 10 minutes was on ' + name + ' (' + Math.round(share * 100) + '%), ' + (phase === 'pre' ? 'before the start' : (nfl ? 'in quarter ' : 'in round ') + (g.period || '?')) + '. Bought at ' + cents(ask) + '.' };
   // Once per market per phase. Keyed by the market ticker, not by 'a' or 'b': when the two sides swap places the same
   // team must not be opened twice, and the other team's signal must not be mistaken for one already taken.
@@ -138,22 +138,34 @@ export function flowSignals(g, now) {
 }
 // Our own UFC record from those paper trades: how often favourites won at each price, and what rolling the two
 // biggest favourites of each card into each other ("a 2x parlay") actually returned.
-export function favStats(rows) {
-  const done = rows.filter((r) => r.setup === 'ufc_fav' && r.status === 'settled' && (r.exit === 0 || r.exit === 1));
+export function favStats(rows, now) {
+  const done = rows.filter((r) => r.setup === 'ufc_fav' && !r.flag && r.status === 'settled' && (r.exit === 0 || r.exit === 1));
   const edges = [0.5, 0.6, 0.7, 0.8, 1.01];
   const buckets = edges.slice(0, -1).map((lo, i) => { const x = done.filter((r) => r.entry >= lo && r.entry < edges[i + 1]); return { lo, hi: Math.min(1, edges[i + 1]), n: x.length, won: x.filter((r) => r.exit === 1).length, avg: x.length ? r3(x.reduce((s, r) => s + r.entry, 0) / x.length) : null }; });
-  // A card's roll is counted only when every favourite taken on it has settled. Counting it while the biggest
-  // favourite was still open rolled the two that happened to finish first, and the figure changed once the card ended.
+  // The two-favourite roll, as a rule fixed before any result is known: on each card, the two favourites taken at the
+  // highest prices ARE the pair. They are chosen from every favourite the engine opened on that card, whatever became
+  // of it, and never replaced afterwards. If either of the two has no plain win-or-lose result (still open, void, no
+  // contest, a draw paid at a set amount, or opened from an input later corrected), the card has no roll: it is counted
+  // in `skipped`, not rolled with whichever two happened to finish. Choosing from the settled ones only let a void 92c
+  // favourite drop out and two cheaper winners take its place, for +96.8%.
   const cardKey = (r) => { let c = null; try { c = r.ctx ? (typeof r.ctx === 'string' ? JSON.parse(r.ctx) : r.ctx).card : null; } catch (e) { c = null; } return c; };
-  const unfinished = new Set(rows.filter((r) => r.setup === 'ufc_fav' && r.status === 'open').map(cardKey).filter(Boolean));
-  const cards = {}; for (const r of done) { let c = null; try { c = r.ctx ? (typeof r.ctx === 'string' ? JSON.parse(r.ctx) : r.ctx).card : null; } catch (e) { c = null; } if (c && !unfinished.has(c)) (cards[c] = cards[c] || []).push(r); }
-  let n = 0; let hit = 0; let ret = 0; let pay = 0;
-  for (const list of Object.values(cards)) {
-    if (list.length < 2) continue; const two = list.slice().sort((x, y) => y.entry - x.entry).slice(0, 2);
-    const cost = (p) => p + 0.07 * p * (1 - p); const payout = 1 / (cost(two[0].entry) * cost(two[1].entry)); // $1 rolled through both, fees in
+  const cards = {}; for (const r of rows) { if (r.setup !== 'ufc_fav' || num(r.entry) === null) continue; const c = cardKey(r); if (c) (cards[c] = cards[c] || []).push(r); }
+  let n = 0; let hit = 0; let ret = 0; let pay = 0; let skipped = 0;
+  const binary = (r) => !r.flag && r.status === 'settled' && (r.exit === 0 || r.exit === 1);
+  // The pair is only final once the card is: a later bout can still open at a higher price. So a card with a favourite
+  // still open, or whose date (from its code, 26DEC28) is not yet a day and a half behind us, waits.
+  const MONTHS = { JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5, JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11 };
+  const cardDay = (c) => { const m = /^(\d{2})([A-Z]{3})(\d{2})$/.exec(String(c)); return m && MONTHS[m[2]] !== undefined ? Date.UTC(2000 + Number(m[1]), MONTHS[m[2]], Number(m[3])) / 1000 : null; };
+  for (const [card, list] of Object.entries(cards)) {
+    if (list.some((r) => r.status === 'open')) { skipped++; continue; }
+    if (num(now) !== null && cardDay(card) !== null && now < cardDay(card) + 36 * 3600) { skipped++; continue; }
+    if (list.length < 2) continue; const two = list.slice().sort((x, y) => y.entry - x.entry || (x.t || 0) - (y.t || 0) || (String(x.id) < String(y.id) ? -1 : 1)).slice(0, 2);
+    if (!binary(two[0]) || !binary(two[1])) { skipped++; continue; }
+    const fmOf = (r) => { let c = r.ctx; if (typeof c === 'string') { try { c = JSON.parse(c); } catch (e) { c = null; } } return core.feeMult(c && num(c.fm)); };
+    const cost = (r) => r.entry + core.FEES.taker * fmOf(r) * r.entry * (1 - r.entry); const payout = 1 / (cost(two[0]) * cost(two[1])); // $1 rolled through both, fees in
     n++; pay += payout; if (two[0].exit === 1 && two[1].exit === 1) { hit++; ret += payout - 1; } else ret -= 1;
   }
-  return { fights: done.length, won: done.filter((r) => r.exit === 1).length, buckets, roll: { cards: n, hit, avgPayout: n ? r2(pay / n) : null, avgReturn: n ? r3(ret / n) : null } };
+  return { fights: done.length, won: done.filter((r) => r.exit === 1).length, buckets, roll: { cards: n, hit, skipped, avgPayout: n ? r2(pay / n) : null, avgReturn: n ? r3(ret / n) : null, rule: 'The two highest-priced favourites opened on a card, fixed at entry. A card where either has no win-or-lose result is skipped.' } };
 }
 
 // Which set a tennis match is in (1, 2 or 3), from every source that says: the scoreboard's list of sets (a finished
@@ -275,6 +287,7 @@ export const REPORT = {
   fees: 'Kalshi paper trades are net of fees: 7% of p(1-p) a contract to buy, the same to sell at the market, a quarter of that for a resting sale at the target, nothing at settlement.',
   whales: 'Whale figures are gross: the Polymarket price an hour after the add against the price when we saw it. No fee, spread or slippage is taken off, and we see the add up to five minutes after it happens.',
   won: 'won counts trades that made money after fees. It is not the number of targets reached: a target can be reached at a loss once both fees are paid (out.targetLost).',
+  policies: 'Void, missed and corrected (excluded) trades are never scored. A two-favourite roll uses the pair fixed at entry and is skipped when either leg has no win-or-lose result. A market quoted in fractions of a cent is shown as quoted and never filled in as a whole-cent price. Fees are the dated schedule in assets/core.js times the series multiplier.',
   evidence: 'Paper trades on synthetic fills, small samples, no held-out test. They show what the rules did, not that the rules are profitable.',
   outcomes: 'target: sold at the plan\'s price. settled: held to the exchange\'s result. timeout: time ran out and it was sold at the bid. cancelled: the plan\'s own stop. missed: no sellable quote in the exit window, so no result. void: never priced. Missed and void trades are left out of every average.',
 };
@@ -291,27 +304,43 @@ export function summarize(rows) {
   for (const r of rows) {
     const s = by[r.setup] = by[r.setup] || blank(r.setup); const miss = String(r.miss || '');
     if (/(^|,)m5(,|$)/.test(miss)) s.samples.m5Missed++; if (/(^|,)m15(,|$)/.test(miss)) s.samples.m15Missed++;
-    if (r.flag) { s.out.flagged++; continue; } // opened from an input later found to be wrong (see the pregame table): shown, never scored
-    if (r.status === 'open') { s.open++; continue; }
-    if (r.status === 'void') { s.out.void++; continue; }
-    if (r.status === 'missed') { s.out.missed++; continue; }
-    if (num(r.net) === null) continue;
+    // One classification (core.outcome), the same one the phase table and the list of trades use.
+    const o = core.outcome(r);
+    if (o.kind === 'excluded') { s.out.flagged++; continue; } // opened from an input later found to be wrong (see the pregame table): shown, never scored
+    if (o.kind === 'open') { s.open++; continue; }
+    if (o.kind === 'void') { s.out.void++; continue; }
+    if (o.kind === 'missed') { s.out.missed++; continue; }
+    if (o.result === 'none') continue;
     s.n++; s.net += r.net; if (num(r.t) !== null) { s.from = s.from === null ? r.t : Math.min(s.from, r.t); const e = num(r.exit_t) !== null ? r.exit_t : r.t; s.to = s.to === null ? e : Math.max(s.to, e); }
-    if (r.net > 0) s.won++; else if (r.net < 0) s.lost++; else s.flat++;
+    if (o.result === 'won') s.won++; else if (o.result === 'lost') s.lost++; else s.flat++;
     s.best = s.best === null ? r.net : Math.max(s.best, r.net); s.worst = s.worst === null ? r.net : Math.min(s.worst, r.net);
-    if (r.status === 'target') { s.out.target++; if (!(r.net > 0)) s.out.targetLost++; }
-    else if (r.status === 'settled') { if (r.exit === 1) s.out.settledWon++; else if (r.exit === 0) s.out.settledLost++; else s.out.settledOther++; }
-    else if (r.status === 'invalid') s.out.cancelled++;
-    else if (r.net > 0) s.out.timeoutUp++; else s.out.timeoutDown++;
+    if (o.kind === 'target') { s.out.target++; if (o.result !== 'won') s.out.targetLost++; }
+    else if (o.kind === 'settledWon') s.out.settledWon++; else if (o.kind === 'settledLost') s.out.settledLost++; else if (o.kind === 'settledOther') s.out.settledOther++;
+    else if (o.kind === 'cancelled') s.out.cancelled++;
+    else if (o.result === 'won') s.out.timeoutUp++; else s.out.timeoutDown++;
     if (num(r.m5) !== null) s.m5n++;
     if (num(r.m15) !== null && num(r.entry) !== null) { s.m15 += (r.m15 - r.entry) * 100; s.m15n++; }
   }
   return Object.keys(SETUPS).map((k) => by[k] || blank(k)).map((s) => {
     const S = SETUPS[s.setup] || {}; // "no record yet" stops being true the moment there is one
     const basis = s.n ? String(S.basis || '').replace(/\s*New setup with no record yet\.\s*/g, ' ').trim() : S.basis || '';
-    return { setup: s.setup, label: S.label || s.setup, basis, research: !S.push, open: s.open, n: s.n, won: s.won, lost: s.lost, flat: s.flat, best: s.best, worst: s.worst, avg: s.n ? Math.round(s.net / s.n * 10) / 10 : null, total: Math.round(s.net * 10) / 10,
+    return { setup: s.setup, label: S.label || s.setup, basis, research: !S.push, gross: !!S.mark /* a mark-out: no fee, spread or slippage taken off (wallet adds) */, open: s.open, n: s.n, won: s.won, lost: s.lost, flat: s.flat, best: s.best, worst: s.worst, avg: s.n ? Math.round(s.net / s.n * 10) / 10 : null, total: Math.round(s.net * 10) / 10,
       m15: s.m15n ? Math.round(s.m15 / s.m15n * 10) / 10 : null, m15n: s.m15n, out: s.out, samples: s.samples, from: s.from, to: s.to };
   });
+}
+
+// The money tests split by when they fired (before the start, or which period), with the average price paid, so a
+// result can be read against its price. won uses the same classification as the scoreboard (made money after fees):
+// it used to count only exit === 1, so a timed sale at +6.6c was a win in one table and not in the other.
+export function phases(rows) {
+  const ph = {};
+  for (const r of rows) {
+    if (!/_flow/.test(r.setup)) continue; const o = core.outcome(r); if (o.result === 'none') continue;
+    let c = null; try { c = r.ctx ? (typeof r.ctx === 'string' ? JSON.parse(r.ctx) : r.ctx) : null; } catch (e) { c = null; }
+    const k = r.setup + '|' + (c && c.phase === 'pre' ? 'before start' : 'in play'); const x = ph[k] = ph[k] || { n: 0, won: 0, lost: 0, net: 0, entry: 0, events: {} };
+    x.n++; x.net += r.net; x.entry += r.entry; if (o.result === 'won') x.won++; else if (o.result === 'lost') x.lost++; x.events[r.event] = 1;
+  }
+  return Object.keys(ph).sort().map((k) => ({ test: k, n: ph[k].n, games: Object.keys(ph[k].events).length, won: ph[k].won, lost: ph[k].lost, avg: Math.round(ph[k].net / ph[k].n * 10) / 10, avgEntry: Math.round(ph[k].entry / ph[k].n * 100) / 100 }));
 }
 
 // Whale grades: does the price move the whale's way in the hour after we see the add? Small samples are pulled toward that category's average.

@@ -6,7 +6,7 @@
   else root.CourtCore = factory();
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
-  var MODEL_VERSION = 'score-2026-12-28';
+  var MODEL_VERSION = 'score-2026-12-28.2'; // .2: a period and clock that cannot both be true give no estimate
   var SD = { nba: 12, nfl: 13.5 };     // spread of the final margin, in points
   var PLEN = { nba: 720, nfl: 900 };   // seconds in a regulation period
   var PERIODS = 4;
@@ -30,8 +30,16 @@
   }
 
   // Share of a regulation game still to play. In overtime the clock is all that is left, so the share is small but not zero.
+  // A period and a clock that cannot both be true (15:00 left in a 12-minute NBA quarter, a negative clock, period
+  // 40) are not a game state: there is no share left to work out, so no estimate and no trade. Read as given, a
+  // 900-second first-quarter clock made the model 63.4% and opened a paper trade.
+  var OT_LEN = { nba: 300, nfl: 900 }; var MAX_PERIOD = 12; // overtime is 5 minutes in the NBA, 10 or 15 in the NFL
+  function clockOk(lg, period, clock) {
+    var pl = PLEN[lg]; if (!pl || num(period) === null || period < 1 || period > MAX_PERIOD || Math.floor(period) !== period || num(clock) === null || clock < 0) return false;
+    return clock <= (period <= PERIODS ? pl : OT_LEN[lg]) + 1e-9;
+  }
   function fracLeft(lg, period, clock) {
-    var pl = PLEN[lg]; if (!pl || !num(period) || period < 1 || num(clock) === null) return null;
+    var pl = PLEN[lg]; if (!pl || !clockOk(lg, period, clock)) return null;
     var left = period <= PERIODS ? (PERIODS - period) * pl + clock : clock;
     return Math.max(0.004, Math.min(1, left / (PERIODS * pl)));
   }
@@ -80,7 +88,7 @@
     var bid = num(q.bid); var ask = num(q.ask); var size = num(q.size);
     if (bid === null || bid <= 0) return { ok: false, why: 'no_bid' };
     if (bid >= 1) return { ok: false, why: 'bad' };
-    if (size !== null && size <= 0) return { ok: false, why: 'empty' };
+    if (size !== null && Math.floor(size + 1e-9) < 1) return { ok: false, why: 'empty' }; // less than one whole contract bid for is nothing to sell into
     if (ask !== null && ask > 0 && bid > ask + 1e-9) return { ok: false, why: 'crossed' };
     if (num(maxAge) !== null && num(now) !== null) { if (num(q.at) === null) return { ok: false, why: 'stale' }; if (now - q.at > maxAge) return { ok: false, why: 'stale' }; }
     return { ok: true, bid: bid, why: null };
@@ -92,7 +100,8 @@
     if (ask === null || ask <= 0 || ask >= 1) return { ok: false, why: 'no_ask' };
     // askSize: how many contracts are offered at the ask, when the feed says. Known and zero is an empty offer, not a
     // price. Not known (null or absent) is left as it was: most feeds do not say.
-    var offered = num(q.askSize); if (offered !== null && offered <= 0) return { ok: false, why: 'empty' };
+    // Contracts are whole here: half a contract offered is nothing that can be bought, the same as none.
+    var offered = num(q.askSize); if (offered !== null && Math.floor(offered + 1e-9) < 1) return { ok: false, why: 'empty' };
     if (bid !== null && bid > ask + 1e-9) return { ok: false, why: 'crossed' };
     if (num(maxAge) !== null && num(now) !== null) { if (num(q.at) === null || now - q.at > maxAge) return { ok: false, why: 'stale' }; }
     return { ok: true, ask: ask, why: null };
@@ -111,7 +120,7 @@
   // What a quote can be used for when buying, in one answer, so every screen words it the same way.
   // Returns { ok, ask, why, size, sized }: size is how many are offered at the ask (null when the venue does not say).
   function entry(q, now, maxAge) {
-    var b = buyable(q, now, maxAge); var size = q ? num(q.askSize) : null;
+    var b = buyable(q, now, maxAge); var size = q ? num(q.askSize) : null; if (size !== null) size = Math.max(0, Math.floor(size + 1e-9)); // whole contracts, rounded down
     if (!b.ok) return { ok: false, ask: null, why: b.why, size: size, sized: size !== null };
     if (!onCent(b.ask)) return { ok: false, ask: b.ask, why: 'grid', size: size, sized: size !== null };
     return { ok: true, ask: b.ask, why: null, size: size, sized: size !== null };
@@ -135,7 +144,55 @@
     return { can: can, left: n - can, gross: Math.round(can * bid * 100) / 100 };
   }
 
-  return { MODEL_VERSION: MODEL_VERSION, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
+  // When something was true, in milliseconds, from a stamp that may be an ISO string, seconds or milliseconds. null
+  // when there is no stamp or it cannot be read. An unreadable time is UNKNOWN: it is never taken for "now".
+  function stampMs(x) {
+    if (x === null || x === undefined || x === '' || typeof x === 'boolean') return null;
+    var t = typeof x === 'number' ? x : /^\d+(\.\d+)?$/.test(String(x)) ? Number(x) : Date.parse(String(x));
+    if (!isFinite(t) || t <= 0) return null; if (t < 1e11) t = t * 1000; // seconds
+    return t;
+  }
+  // How one closed paper trade came out, in one place, so the scoreboard, the phase table, the list of trades and any
+  // export all say the same thing. kind: how it ended. result: whether it made money (net after fees for a Kalshi
+  // trade; the gross price move for a wallet mark, which carries no fee here).
+  //   won / lost / flat   by the sign of net
+  //   none                no result: still open, never priced, no sellable quote at the exit, or opened from an input
+  //                       that was later corrected (flag)
+  function outcome(r) {
+    if (!r) return { result: 'none', kind: 'none' };
+    var kind = r.flag ? 'excluded' : r.status === 'open' ? 'open' : r.status === 'void' ? 'void' : r.status === 'missed' ? 'missed'
+      : r.status === 'target' ? 'target' : r.status === 'invalid' ? 'cancelled'
+      : r.status === 'settled' ? (r.exit === 1 ? 'settledWon' : r.exit === 0 ? 'settledLost' : 'settledOther') : 'timeout';
+    var net = num(r.net); var counted = !r.flag && kind !== 'open' && kind !== 'void' && kind !== 'missed' && net !== null;
+    return { kind: kind, result: !counted ? 'none' : net > 0 ? 'won' : net < 0 ? 'lost' : 'flat', net: counted ? net : null };
+  }
+  // Does a point feed's games-per-set agree with the scoreboard on EVERY set? ga, gb: games won by a and by b, one
+  // number a set. One source at 6-4 and the other at 4-6, both 0-0 in the second, is a different match or a swapped pair.
+  function setsAgree(sets, ga, gb) {
+    if (!Array.isArray(sets) || !sets.length || !Array.isArray(ga) || !Array.isArray(gb) || ga.length !== sets.length || gb.length !== sets.length) return false;
+    for (var i = 0; i < sets.length; i++) if (!Array.isArray(sets[i]) || ga[i] !== sets[i][0] || gb[i] !== sets[i][1]) return false;
+    return true;
+  }
+  // One wallet alert, worded once for the phone, the page and the command line, with whether it is worth a
+  // notification at all. tell is false for a market maker's fill (or a wallet that loses over its life), a hedge, and a
+  // trim of the lighter side. A sale is known from the fills; when what is left could not be read, the note says so
+  // and never says "nothing left". money: a function that formats dollars (each caller has its own).
+  function whaleNote(a, money) {
+    var k = money || function (x) { return '$' + Math.round(x / 1000) + 'k'; }; var c = function (x) { return Math.round(x * 100) + '¢'; };
+    var maker = !!(a.maker && a.maker.is); var where = a.title + (a.cat ? ' (' + a.cat + ')' : '');
+    if (a.sell) {
+      var left = a.kind === 'switch' ? ', bought ' + k(a.bought) + ' of ' + a.to : a.heldShares === null || a.heldShares === undefined ? '. What it still holds could not be read' : a.left ? ', still holds ' + k(a.left) : a.kind === 'exit' ? ', nothing left' : '';
+      return { tell: !maker, sell: true, title: a.whale + (a.kind === 'switch' ? ' switched from ' + a.outcome + ' to ' + a.to : a.kind === 'exit' ? ' sold out of ' + a.outcome : ' sold ' + k(a.sold) + ' of ' + a.outcome),
+        body: where + '. Sold ' + k(a.sold) + (a.price ? ' at ' + c(a.price) : '') + left + '.' };
+    }
+    var tell = !maker && a.lean !== 'against' && !a.quiet;
+    if (a.grouped) return { tell: tell, sell: false, title: a.whale + ' added ' + k(a.added) + ' on ' + a.outcome + (a.lean === 'hedged' ? ' (works both sides)' : ''),
+      body: where + '. Whole position: paid ' + k(a.net.for) + ' if ' + a.outcome + ' win, ' + k(a.net.against) + ' if ' + a.other + ' win.' };
+    return { tell: tell, sell: false, title: a.whale + (a.fresh ? ' opened ' : ' added ') + k(a.added) + ' on ' + (a.outcome || 'one side') + (a.lean === 'hedged' ? ' (partly hedged)' : a.lean === 'against' ? ' (a hedge)' : ''),
+      body: where + '. Bought at ' + c(a.paid) + ', stake now ' + k(a.stake) + '.' };
+  }
+
+  return { MODEL_VERSION: MODEL_VERSION, clockOk: clockOk, stampMs: stampMs, outcome: outcome, setsAgree: setsAgree, whaleNote: whaleNote, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
     sideOf: sideOf, sellable: sellable, buyable: buyable, entry: entry, onCent: onCent, FEES: FEES, feeMult: feeMult, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor, sellNow: sellNow,
     QUOTE_MAX_MS: 90000 }; // how old a quote may be and still be acted on, in the page and everywhere else
 });

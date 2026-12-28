@@ -6,13 +6,13 @@ const { form } = require('../lib/detail');
 const feed = require('../lib/feed');
 const { lastName } = require('../lib/kalshi');
 const sports = require('../lib/sports');
-const { param } = require('../lib/http');
+const { param, publicError } = require('../lib/http');
 module.exports = (req, res) => send(res, 30, async () => {
   const t = Date.now();
   if (param(req, 'only') === 'logger') { const r = await fetch('https://court-edge-logger.jnikam1.workers.dev/' + (param(req, 'path') || 'status'), { headers: { Accept: 'application/json' } }); return r.json(); }
   if (param(req, 'only') === 'ufc') return { asOf: new Date().toISOString(), ufc: await require('../lib/ufc').diag() };
   if (param(req, 'only') === 'sports') return { asOf: new Date().toISOString(), sports: await sports.diag() }; // NBA and NFL sources on their own
-  const part = async (fn) => { const s = Date.now(); try { return Object.assign(await fn(), { ms: Date.now() - s }); } catch (e) { return { error: String(e.message || e), ms: Date.now() - s }; } };
+  const part = async (fn) => { const s = Date.now(); try { return Object.assign(await fn(), { ms: Date.now() - s }); } catch (e) { return { error: publicError(e), ms: Date.now() - s }; } }; // which part failed and how long it took, not another system's words
   const [f, m, p, k] = await Promise.all([
     part(async () => { const s = await scan(); const pick = s.matches.find((x) => x.tour !== 'CH') || s.matches[0]; if (!pick) return { skipped: true }; const r = await form(pick.event); return { event: pick.event, h2hTableLoaded: !r.h2h.missing, meetings: r.h2h.meetings.length, resultsA: r.a.results.length, withScores: r.a.results.filter((x) => x.score).length }; }),
     part(async () => { const s = await scan(); return { matches: s.matches.length, withScore: s.matches.filter((x) => x.pm).length }; }),

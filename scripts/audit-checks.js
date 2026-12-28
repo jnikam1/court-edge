@@ -207,8 +207,10 @@ const board = (S, row) => { S.app['/api/sports'] = { t: S.now(), games: [row], t
       S.kalshi[TK(1)] = S.q(0.54, 0.56); const again = await S.post('/rules', rule({ rev: 1000, price: 0.85 })); assert.strictEqual(again.body.same, true);
       assert.ok(S.one('SELECT fired FROM rules').fired > 0, 'the retry re-armed the alert and erased the touch'); assert.strictEqual((await S.post('/latest', { endpoint: PHONE, v: 2 })).body.notes.filter((n) => n.mine).length, 1, 'and its alert is still waiting for the phone');
       const clash = await S.post('/rules', rule({ rev: 1000, price: 0.9 })); assert.strictEqual(clash.body.conflict, true); assert.strictEqual(S.one('SELECT price FROM rules').price, 0.85, 'the change recorded first stands');
-      // an older build of the page sends no revision: it is still the newest change, even twice in one millisecond
-      await S.post('/rules', { endpoint: PHONE, id: 'old', ticker: TK(2), title: 'x', op: 'bid>=', price: 0.8 }); await S.post('/rules', { endpoint: PHONE, id: 'old', ticker: TK(2), title: 'x', op: 'bid>=', price: 0.9 });
+      // An older build of the page sends no revision: on a phone that has never sent one it is still the newest change,
+      // even twice in one millisecond. (On a phone that has, it is an old tab and is refused: see the follow-up checks.)
+      const OLD = PHONE + '-old'; await S.post('/subscribe', { endpoint: OLD });
+      await S.post('/rules', { endpoint: OLD, id: 'old', ticker: TK(2), title: 'x', op: 'bid>=', price: 0.8 }); await S.post('/rules', { endpoint: OLD, id: 'old', ticker: TK(2), title: 'x', op: 'bid>=', price: 0.9 });
       assert.strictEqual(S.one("SELECT price FROM rules WHERE id LIKE '%:old'").price, 0.9);
     } finally { S.done(); }
   });
@@ -323,7 +325,7 @@ const board = (S, row) => { S.app['/api/sports'] = { t: S.now(), games: [row], t
     await withLibs({ getJson: async (url) => (/injuries/.test(url) ? { season: 2026 } : {}) }, async (lib) => { const w = await lib('sports').watch(); assert.deepStrictEqual(w.feeds, { nba: false, nfl: false }, 'an answer with no list says the injury feed is not known'); });
     S = await logger('h5inj', { env: { EVERY: '1' } }); try {
       const QB = { t: 0, id: 'nfl|DEN|testqb', lg: 'nfl', team: 'DEN', teamName: 'Denver', event: EV, start: 0, name: 'Test QB', tag: 'Out', lo: 3, hi: 6, why: 'starting quarterback', mid: 0.4, vs: 'Kansas City' };
-      const feed = (list) => { S.app['/api/sports'] = { t: S.now(), games: [], inj: list, teams: ['nfl|DEN'], feeds: { nfl: true } }; };
+      const feed = (list) => { S.app['/api/sports'] = { t: S.now(), games: [], inj: list, teams: ['nfl|DEN'], covered: ['nfl|DEN'], feeds: { nfl: true } }; }; // covered: the report has Denver's section in it, with or without this player
       feed([QB]); await S.run(); await S.post('/subscribe', { endpoint: PHONE }); feed([QB]); await S.run();
       feed([]); await S.run(); assert.strictEqual(S.one('SELECT tag, gone FROM inj').tag, 'Out', 'one report without him does not clear him'); assert.ok(S.one('SELECT gone FROM inj').gone > 0);
       feed([QB]); await S.run(); assert.strictEqual(S.one('SELECT gone FROM inj').gone, null, 'back on the list: he was never off it');
@@ -361,7 +363,9 @@ const board = (S, row) => { S.app['/api/sports'] = { t: S.now(), games: [row], t
     assert.strictEqual(P.orient(ev('x', 0, { names: ['Carl Able', 'Dan Able'] }), 'Arthur Able', 'Bobby Brown'), null, 'names that do not settle it one-to-one give nothing');
     assert.strictEqual(SC.askOf({ bid: 0.75, ask: 0.77, askSize: 100 }), 0.77); assert.strictEqual(SC.askOf({ bid: 0.75, ask: 0 }), null, 'a 0¢ ask showed an 82.7¢ edge'); assert.strictEqual(SC.askOf({ bid: 0.75, ask: 0.77, askSize: 0 }), null); assert.strictEqual(SC.askOf({ bid: 0.83, ask: 0.77 }), null);
     assert.strictEqual(SC.bookOk({ a: { bid: 0.83, ask: 0.77 }, b: { bid: 0.23, ask: 0.25 } }), false, 'one player\'s crossed book spoils the pair'); assert.strictEqual(SC.bookOk({ a: { bid: 0.75, ask: 0.77 }, b: { bid: null, ask: null } }), true);
-    assert.ok(/sets\.every\(\(st, i\) => ga\[i\] === st\[0\] && gb\[i\] === st\[1\]\)/.test(read('lib/scan.js')), 'the point feed has to agree on every set, not just the one in play');
+    // the point feed has to agree on every set, not just the one in play: one rule (core.setsAgree), used by the scanner and the logger
+    assert.ok(/core\.setsAgree\(sets, ga, gb\)/.test(read('lib/scan.js')) && /core\.setsAgree\(sets, ga, gb\)/.test(read('worker/src/index.js')));
+    assert.strictEqual(Core.setsAgree([[6, 4], [0, 0]], [6, 0], [4, 0]), true); assert.strictEqual(Core.setsAgree([[6, 4], [0, 0]], [4, 0], [6, 0]), false, '6-4 on one and 4-6 on the other'); assert.strictEqual(Core.setsAgree([[6, 4], [0, 0]], [6], [4]), false);
   });
 
   // ================================================================== H7: the same stretch of time on both markets
@@ -396,9 +400,11 @@ const board = (S, row) => { S.app['/api/sports'] = { t: S.now(), games: [row], t
     r = await run([f('SELL', 100000, 0.5)], []); assert.strictEqual(r.alerts[0].kind, 'exit');
     for (const page of [{ has_more: true, next_cursor: 'more' }, { has_more: true, next_cursor: null }]) { r = await run([f('BUY', 100000, 0.8)], [pos(0, 200000)], { page }); assert.deepStrictEqual([r.alerts.length, r.partial, r.withheld], [0, true, 1], 'a window not read to its start: ' + JSON.stringify(page)); }
     r = await run([f('BUY', 100000, 0.8)], [pos(0, 120000), pos(1, 300000)]); assert.strictEqual(r.alerts.length, 1); assert.strictEqual(r.alerts[0].outcome, 'B', 'it holds 300k of B against 120k of A: its position is B'); assert.strictEqual(r.alerts[0].quiet, true, 'and buying A was the lighter side, not an add to promote');
-    const match = pos(0, 120000, { outcome: 'Denver', opposite_outcome: 'Oklahoma City' }); const fut = (team, out, size, price) => ({ condition_id: 'F' + team, slug: 'f', event_slug: 'title', status: 'OPEN', title: 'Will ' + team + ' win the 2028 title?', outcome: out, current_size: size, current_price: price, avg_price: 0.5 });
-    let sb = A.seriesBook([match, fut('Denver', 'No', 300000, 0.5)], 'nba-a-b'); assert.strictEqual(sb.lead, 'Denver'); assert.strictEqual(sb.pay['Oklahoma City'], 0, 'a future at a similar price reversed the head-to-head');
-    sb = A.seriesBook([match, fut('Denver', 'No', 300000, 0.5), fut('Oklahoma City', 'Yes', 10, 0.52)], 'nba-a-b'); assert.strictEqual(sb.lead, 'Oklahoma City', 'when both teams\' title prices add to one, this match decides the title and it is the same bet');
+    // A title future is the same bet as a match only when the pair is there, the two prices add to one AND the title is
+    // dated for the year of the match (the match's own address ends in its date). The dated match here is a 2028 final.
+    const FIN = 'nba-den-okc-2028-06-10'; const match = pos(0, 120000, { slug: FIN, event_slug: FIN, outcome: 'Denver', opposite_outcome: 'Oklahoma City' }); const fut = (team, out, size, price) => ({ condition_id: 'F' + team, slug: 'f', event_slug: 'title', status: 'OPEN', title: 'Will ' + team + ' win the 2028 title?', outcome: out, current_size: size, current_price: price, avg_price: 0.5 });
+    let sb = A.seriesBook([match, fut('Denver', 'No', 300000, 0.5)], FIN); assert.strictEqual(sb.lead, 'Denver'); assert.strictEqual(sb.pay['Oklahoma City'], 0, 'a future at a similar price reversed the head-to-head');
+    sb = A.seriesBook([match, fut('Denver', 'No', 300000, 0.5), fut('Oklahoma City', 'Yes', 10, 0.52)], FIN); assert.strictEqual(sb.lead, 'Oklahoma City', 'when both teams\' title prices add to one and the title is for this match\'s year, this match decides the title and it is the same bet');
   });
 
   await check('H8 the logger: the wallet feed\'s first answer is the baseline even when the logger\'s first minute did not ask for it, and the 41st open Polymarket market gets its sample', async () => {
@@ -510,9 +516,10 @@ const board = (S, row) => { S.app['/api/sports'] = { t: S.now(), games: [row], t
   await check('M4 evidence: the offline evaluation is the same every run, scores the model against the market on later events only, keeps probability and return apart, and says plainly when there is no data', async () => {
     const E = require(path.join(root, 'scripts', 'evaluate.js')); const { spawnSync } = require('child_process');
     const a = E.evaluate(E.example()); const b = E.evaluate(E.example()); assert.deepStrictEqual(a, b, 'the same input gave two different answers');
-    assert.strictEqual(a.trainRecords + a.testRecords, a.records); assert.ok(a.testFrom > 0 && a.testEvents === 72); assert.ok(a.probability.model.brier > 0 && a.probability.market.brier > 0 && Array.isArray(a.probability.interval95)); assert.ok(a.buyAtAskHoldToResult.bets > 0 && /ceiling/.test(a.buyAtAskHoldToResult.note));
+    assert.strictEqual(a.trainRecords + a.testRecords + a.straddlingRecords, a.records); assert.ok(a.testFrom > 0 && a.testEvents === 72); assert.ok(a.probability.model.brier > 0 && a.probability.market.brier > 0 && Array.isArray(a.probability.interval95)); assert.ok(a.buyAtAskHoldToResult.bets > 0 && /ceiling/.test(a.buyAtAskHoldToResult.note));
     assert.ok(a.warnings.some((w) => /Only 72 held-out events/.test(w)), 'a small sample is said to be small');
-    const sp = E.split([{ t: 1, event: 'A' }, { t: 9, event: 'A' }, { t: 2, event: 'B' }, { t: 3, event: 'C' }, { t: 4, event: 'D' }], 0.5); assert.deepStrictEqual(sp.train.map((r) => r.event), ['A', 'A', 'B'], 'every record of an event is on one side of the split'); assert.deepStrictEqual(sp.test.map((r) => r.event), ['C', 'D']);
+    const sp = E.split([{ t: 1, event: 'A' }, { t: 9, event: 'A' }, { t: 2, event: 'B' }, { t: 3, event: 'C' }, { t: 4, event: 'D' }], 0.5); assert.deepStrictEqual(sp.train.map((r) => r.event), ['B'], 'every record of an event is on one side of the split'); assert.deepStrictEqual(sp.test.map((r) => r.event), ['C', 'D']);
+    assert.deepStrictEqual(sp.straddle.map((r) => r.event), ['A', 'A'], 'an event that runs across the cut-off (first record before it, last after) is in neither half'); assert.ok(sp.train.every((r) => r.t < sp.cutAt) && sp.test.every((r) => r.t >= sp.cutAt));
     const rows = E.normalise([{ t: 1, event: 'E', model: 0.6, entry: 0.5, status: 'settled', exit: 1 }, { t: 2, event: 'E', model: 0.6, entry: 0.5, status: 'open' }, { t: 3, event: 'F', model: 0.6, entry: 0.5, status: 'settled', exit: 1, flag: 'pregame' }, { junk: 1 }]);
     assert.deepStrictEqual([rows.rows.length, rows.skipped, rows.rows[0].outcome, rows.rows[1].outcome, rows.rows[2].eligible], [3, 1, 1, null, false], 'rows from the logger are read, open ones have no outcome, flagged ones are not counted as bets');
     const none = spawnSync(process.execPath, [path.join(root, 'scripts', 'evaluate.js')], { encoding: 'utf8' }); assert.strictEqual(none.status, 0); assert.ok(/^Empirical results unavailable: no dataset was given\./.test(none.stdout), none.stdout.slice(0, 80));

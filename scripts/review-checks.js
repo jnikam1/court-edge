@@ -257,7 +257,7 @@ async function logger(tag, opts) {
     assert.strictEqual(Sp.liveModel(L.nba, 0.8, 0, 5, 300), 0.607, 'the page used to say 50%'); assert.strictEqual(Sp.liveModel(L.nfl, 0.8, 0, 5, 600), 0.634);
     for (const lg of ['nba', 'nfl']) for (const pre of [0.2, 0.5, 0.71, 0.9]) for (const lead of [-14, -3, 0, 6, 21]) for (const [period, clock] of [[1, 700], [2, 0], [3, 411], [4, 30], [5, 120], [6, 60]])
       assert.strictEqual(Sp.liveModel(L[lg], pre, lead, period, clock), B.gameModel(lg, pre, lead, period, clock), [lg, pre, lead, period, clock].join(' '));
-    assert.strictEqual(B.MODEL_VERSION, Core.MODEL_VERSION); assert.ok(/^score-\d{4}-\d{2}-\d{2}$/.test(Core.MODEL_VERSION));
+    assert.strictEqual(B.MODEL_VERSION, Core.MODEL_VERSION); assert.ok(/^score-\d{4}-\d{2}-\d{2}(\.\d+)?$/.test(Core.MODEL_VERSION));
     assert.strictEqual(Core.winProb('nba', 0.5, 0, 5, 300), 0.5, 'two even teams level in overtime are a coin flip'); assert.strictEqual(Core.winProb('nba', 0.8, 0, null, 300), null);
     for (const f of [path.join('lib', 'sports.js'), path.join('worker', 'src', 'brain.js'), path.join('assets', 'app.js')]) assert.ok(!/0\.2316419/.test(fs.readFileSync(path.join(root, f), 'utf8')) || f.indexOf('sports') >= 0, f + ' carries no second copy of the formula');
     assert.ok(/<script src="\/assets\/core\.js" defer><\/script>\s*<script src="\/assets\/app\.js" defer>/.test(fs.readFileSync(path.join(root, 'index.html'), 'utf8')), 'the page loads the shared file before its own code');
@@ -383,10 +383,10 @@ async function logger(tag, opts) {
     // paused stays paused
     assert.ok(/r = changeRule\(edit\.id, function \(x\) \{/.test(js) && /var want = !!r && !r\.fired && !r\.paused;/.test(js), 'editing keeps the same alert and does not send a paused one'); assert.ok(!/if \(edit\) dropRule\(edit\.id\); var r = addRule/.test(js));
     assert.ok(/if \(!want && !\(x && !x\.fired\)\) \{[^\n]*return; \}[^\n]*\n\s*if \(r\.remote\) \{ r\.remote = false; ch = true; \} syncRule\(r\.id\); \}\);/.test(js), 'a paused alert found armed on the logger is disarmed there');
-    assert.ok(/if \(r\) \{ if \(Math\.abs\(r\.price - o\[1\]\) > 1e-9\) changeRule\(r\.id, function \(y\) \{ y\.price = o\[1\]; y\.created = nowS\(\); \}\); return; \}/.test(js), 'changing a level keeps a paused alert paused');
+    assert.ok(/if \(r\) \{ if \(Math\.abs\(r\.price - o\[1\]\) > 1e-9 && !changeRule\(r\.id, function \(y\) \{ y\.price = o\[1\]; y\.created = nowS\(\); \}\)\) lost\.push\(o\[2\]\); return; \}/.test(js), 'changing a level keeps a paused alert paused'); // (the same call; its answer is now read, so an alert the device did not keep is reported)
     // freshness: a list that failed to refresh keeps its age, and a market gone from a complete list is dropped
     const D = { now }; const Q = { by: {}, at: {}, seen: {} }; const leagueOf = (ev) => (/^KXNBA/.test(ev) ? 'nba' : /^KXNFL/.test(ev) ? 'nfl' : null);
-    const fx = new Function('Q', 'leagueOf', 'Date', 'var QUOTE_MAX = 90000;' + [grab(/var feedOf = function \(ev\) \{.*?\};/), grab(/var freshQ = function \(ev\) \{.*?\};/), grab(/function takeList\(feed, list, asOf\) \{[\s\S]*?\n  \}/)].join('\n') + ' return { takeList: takeList, freshQ: freshQ };')(Q, leagueOf, { now: () => D.now });
+    const fx = new Function('Q', 'leagueOf', 'Date', 'Core', 'var QUOTE_MAX = 90000;' + [grab(/var feedOf = function \(ev\) \{.*?\};/), grab(/var freshQ = function \(ev\) \{.*?\};/), grab(/function takeList\(feed, list, asOf\) \{[\s\S]*?\n  \}/)].join('\n') + ' return { takeList: takeList, freshQ: freshQ };')(Q, leagueOf, { now: () => D.now }, require('../assets/core.js')); // (takeList reads the list's own time through the shared rules now, so the harness hands them in)
     fx.takeList('nba', [{ event: 'KXNBAGAME-1', a: { bid: 0.81 } }, { event: 'KXNBAGAME-2', a: { bid: 0.5 } }]); fx.takeList('nfl', [{ event: 'KXNFLGAME-1' }]);
     assert.strictEqual(fx.freshQ('KXNBAGAME-1'), true); D.now += 120000; assert.strictEqual(fx.freshQ('KXNBAGAME-1'), false, 'two minutes after the last good refresh, an 81¢ row is not a price'); assert.strictEqual(Q.by['KXNBAGAME-1'].a.bid, 0.81, 'it is still there to show, with its age');
     fx.takeList('nba', [{ event: 'KXNBAGAME-2', a: { bid: 0.5 } }]); assert.strictEqual(Q.by['KXNBAGAME-1'], undefined, 'gone from a complete list: dropped'); assert.ok(Q.by['KXNFLGAME-1'], 'another feed\'s rows are untouched'); assert.strictEqual(fx.freshQ('KXNBAGAME-2'), true);
@@ -563,12 +563,19 @@ async function logger(tag, opts) {
       for (let i = 0; i < 26; i++) { await S.post('/rules', { endpoint: phone, id: 'f' + String(i).padStart(2, '0'), ticker: tk(i), title: 'Alert ' + i, op: 'bid>=', price: 0.8 }); S.kalshi[tk(i)] = S.q(0.81, 0.83); }
       // one long-expired alert goes first in the same write, which is what used to push a rule's two statements into different batches
       S.db.prepare("INSERT INTO rules (id, endpoint, ticker, title, op, price, url, created) VALUES ('!aged', ?, 'KXNBAGAME-26DEC28H99-AAA', 'Old', 'bid>=', 0.8, '/#alerts', ?)").run(phone, S.now() - 5 * 86400);
-      let n = 0; S.hooks.failBatch = (list) => list.some((x) => /INTO jobs/.test(x.sql)) && ++n === 2; // the second batch of reached rules fails
+      // Since the 324f131 follow-up the crossing is recorded for every rule in one transaction and the alerts are queued
+      // in a second one that is picked up again after a failure. So the write that is made to fail here is the queueing,
+      // and what is checked is that no reached rule is left without its alert once the next run has gone by, even though
+      // the price has fallen back by then. (Before, a failed page left its rules armed, to be reached again "next
+      // minute", which only worked if the price was still there.)
+      let n = 0; S.hooks.failBatch = (list) => list.some((x) => /INTO jobs/.test(x.sql)) && ++n === 1; // the queueing of the reached rules fails
       await S.run().catch(() => null); S.hooks.failBatch = null;
       const c = () => ({ fired: S.db.prepare('SELECT COUNT(*) n FROM rules WHERE fired > 0').get().n, jobs: S.db.prepare("SELECT COUNT(*) n FROM jobs WHERE id LIKE 'r:%'").get().n });
-      assert.strictEqual(n, 2, 'the failure was really injected'); assert.strictEqual(c().fired, c().jobs, 'reached rules and queued alerts match: ' + JSON.stringify(c())); assert.ok(c().fired >= 1 && c().fired < 26);
+      assert.strictEqual(n, 1, 'the failure was really injected'); assert.deepStrictEqual(c(), { fired: 26, jobs: 0 }, 'every crossing is on record, and nothing is queued yet: ' + JSON.stringify(c()));
+      for (let i = 0; i < 26; i++) S.kalshi[tk(i)] = S.q(0.53, 0.55); // the price has gone by the next minute
+      await S.run(); assert.deepStrictEqual(c(), { fired: 26, jobs: 26 }, 'the alerts that could not be queued are queued on the next run');
       assert.strictEqual(S.db.prepare("SELECT COUNT(*) n FROM rules r WHERE r.fired > 0 AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.id = 'r:' || r.id || ':' || r.fired)").get().n, 0, 'each reached rule has its own alert');
-      await S.run(); await S.run(); assert.deepStrictEqual(c(), { fired: 26, jobs: 26 }, 'the ones that failed are reached on the next runs');
+      await S.run(); assert.deepStrictEqual(c(), { fired: 26, jobs: 26 }, 'and none is queued twice');
     } finally { S.done(); }
     S = await logger('r4race', { env: { EVERY: '1' } }); const p1 = 'https://web.push.apple.com/QRace1'; const p2 = 'https://web.push.apple.com/QRace2';
     try {
@@ -593,11 +600,11 @@ async function logger(tag, opts) {
     const js = fs.readFileSync(path.join(root, 'assets', 'app.js'), 'utf8');
     assert.ok(/var p = d\[cs\.side\]; if \(!p \|\| staleD\(d\)\) return null;/.test(js) && /if \(!book\.ok && \(cs\.mode === 'take' \|\| book\.why === 'crossed'\)\) return null;/.test(js), 'the calculator refuses a stale or crossed book');
     assert.ok(/var depth = v !== 'kalshi' \? 'none' : !has\(sq\.size\) \? 'unknown' : sq\.size >= x\.qty \? 'whole' : 'part';/.test(js) && /if \(sale\.depth === 'part'\) \{ line\('verdict', 'only ' \+ sale\.can/.test(js), 'a held position is valued for what can be sold');
-    assert.ok(/if \(freshBid && whole\) btn\('Mark sold at '/.test(js) && !/if \(has\(bid\)\) btn\('Mark sold at '/.test(js), 'no one-tap sale at an old price or for more than is bid');
+    assert.ok(/if \(freshBid && whole\) \{ var soldB = btn\('Mark sold at '/.test(js) && !/if \(has\(bid\)\) (\{ var soldB = )?btn\('Mark sold at '/.test(js), 'no one-tap sale at an old price or for more than is bid');
     assert.ok(/var picked = cur\.event === m\.event && cs\.tk \? Core\.sideOf\(m, cs\.tk\) : null;/.test(js) && /else if \(pos && sideNow\(pos, m\) && \(!picked \|\| picked === sideNow\(pos, m\)\)\)/.test(js), 'the alert sheet opens on the team picked on the page, whatever is held');
     assert.ok(/var kSel = cs\.tk \? Core\.sideOf\(d, cs\.tk\) : null; var favA = kSel \? kSel === 'a' :/.test(js) && /calc\(cur\.d\); quoteStrip\(cur\.d\); chart\(cur\.d\); if \(cur\.kind === 'game'\) gHead\(cur\.d\); else head\(cur\.d\); \}\)/.test(js), 'the chart follows the same pick and redraws when it changes');
     assert.ok(/var DETAIL_BOXES = \['dHead', 'dQuote',/.test(js), 'the quote strip is cleared with the rest of the page on leaving');
-    assert.ok(/if \(!has\(st\.price\) \|\| !has\(st\.qty\) \|\| st\.target === undefined \|\| st\.stop === undefined \|\| !\(st\.price >= 0\.01 && st\.price <= 0\.99\)/.test(js), 'a position is not saved from a box that holds no usable number');
+    assert.ok(/if \(!has\(st\.price\) \|\| !has\(st\.qty\) \|\| !\(st\.price >= 0\.01 && st\.price <= 0\.99\) \|\| !\(st\.qty >= 1\) \|\| Math\.floor\(st\.qty\) !== st\.qty\) return null;/.test(js) && /if \(!rec \|\| st\.target === undefined \|\| st\.stop === undefined\) \{ say\('Check the numbers'/.test(js), 'a position is not saved from a box that holds no usable number'); // (the test of the boxes moved into recordOf, which the total on the sheet and Save both use)
     assert.ok(/box\.appendChild\(el\('div', 'small', 'Read: ' \+/.test(js) && !/el\('span', 'chip', d\.read && d\.read\.title \? d\.read\.title : 'No read'\)/.test(js), 'the read is wrapping text, not a one-line chip');
   });
 
@@ -719,7 +726,7 @@ async function logger(tag, opts) {
       const two = await Sp.polyGame(L, { event: ev, day: '20261227', a: kc, b: den }); assert.strictEqual(asks, 1, 'the second read is served from the cache'); assert.deepStrictEqual(two.bid, [0.81, 0.18], 'Kansas City first now: Denver is still the 18¢ side'); assert.deepStrictEqual(two.names, ['Chiefs', 'Broncos']); assert.strictEqual(two.at, one.at, 'the time is Polymarket\'s, not this read\'s');
       const odd = await Sp.polyGame(L, { event: ev, day: '20261227', a: { code: 'NE', name: 'Patriots', full: 'New England Patriots' }, b: den }); assert.strictEqual(odd.bid, null, 'a team the answer does not name gets no price'); assert.strictEqual(odd.matched, false);
       // the page keeps that time, and the Positions tab judges freshness by it
-      assert.ok(/var pat = pm && has\(pm\.at\) && isFinite\(Number\(pm\.at\)\) \? Math\.min\(at, Number\(pm\.at\)\) : at;/.test(jsApp) && /Q\.pm\[ev\] = \{ bid: pm && pm\.bid \? pm\.bid : null, a: ta, b: tb, t: pat \};/.test(jsApp), 'a held Polymarket quote is stamped with its own time');
+      assert.ok(/var own = pm \? Core\.stampMs\(pm\.at\) : null; var pat = own !== null \? \(at \? Math\.min\(at, own\) : Math\.min\(got, own\)\) : at;/.test(jsApp) && /Q\.pm\[ev\] = \{ cond: cond, bid: pm && pm\.bid \? pm\.bid : null, a: ta, b: tb, t: pat, got: got,/.test(jsApp), 'a held Polymarket quote is stamped with its own time');
       assert.ok(!/Q\.pm\[ev\] = \{[^}]*t: Date\.now\(\) \}/.test(jsApp), 'never with the time it happened to arrive');
     } finally { global.fetch = realFetch; }
   });
@@ -932,7 +939,7 @@ async function logger(tag, opts) {
   await check('T11 the page: no entry price is filled in from a missing, crossed or stale quote, and a one-tap sale on Kalshi needs depth known to cover the position', () => {
     assert.ok(/var e = Core\.entry\(\{ bid: d\[k\]\.bid, ask: d\[k\]\.ask, askSize: d\[k\]\.askSize \}\);/.test(jsApp) && /e\.why === 'crossed' \? 'the quote is crossed \(bid above ask\)' : e\.why === 'empty' \? 'nothing is offered at the ask right now'/.test(jsApp), 'the sheet uses the shared rule for a quote that can be bought'); // marker updated: the sheet now asks core.entry, which adds the size at the ask and the cent grid to the same rule
     assert.ok(/if \(!st\.typed\.price\) st\.price = e\.ok \? e\.ask : null;/.test(jsApp) && !/: 0\.5; st\.qty = Math\.max\(1, Core\.contractsFor/.test(jsApp), 'and leaves the boxes empty: the 50¢ fallback is gone');
-    assert.ok(/if \(staleD\(d\)\) return \{ ok: false, why: 'the prices here are '/.test(jsApp), 'old prices are not filled in either');
+    assert.ok(/if \(staleD\(d\)\) return \{ ok: false, why: oldD\(d\) \};/.test(jsApp) && /'the prices here are ' \+ agoMs\(a\) \+ ' old'/.test(jsApp), 'old prices are not filled in either');
     assert.ok(/if \(!has\(st\.price\) \|\| !has\(st\.qty\) \|\|/.test(jsApp), 'Save does nothing while they are empty');
     assert.ok(/var whole = has\(bid\) && \(sale\.depth === 'whole' \|\| sale\.depth === 'none'\);/.test(jsApp), 'unknown Kalshi depth does not offer "Mark sold at"');
     assert.ok(/if \(quoteAt\) y\.exitQuoteAt = Math\.floor\(quoteAt \/ 1000\);/.test(jsApp) && /close\('sold', bid, q2\.at\);/.test(jsApp), 'a one-tap sale records when its price was true');
@@ -1027,8 +1034,13 @@ async function logger(tag, opts) {
       assert.strictEqual((await S.post('/rules', R({ rev: 250, price: 0.5 }))).body.stale, true, 'nor an older edit'); assert.strictEqual(S.db.prepare('SELECT price FROM rules').get().price, 0.9);
       // the second route to the same change
       assert.strictEqual((await S.post('/rules', { endpoint: phone, id: 'r1', rev: 400, off: true })).body.rev, 400); assert.strictEqual(count(), 0); assert.deepStrictEqual((await list()).gone, [{ id: 'r1', rev: 400 }]);
-      // a build of the page that sends no revision still works, and is stamped on arrival
-      assert.strictEqual((await S.post('/rules', R({ id: 'old' }))).status, 200); assert.ok(S.db.prepare("SELECT rev FROM rules WHERE id LIKE '%:old'").get().rev > 1e12); assert.strictEqual((await S.post('/rules/delete', { endpoint: phone, id: 'old' })).status, 200); assert.strictEqual(count(), 0);
+      // A build of the page that sends no revision still works on a phone that has never sent one, and is stamped on
+      // arrival. On a phone that HAS sent one (this one), a request without a revision can only be an old tab, and since
+      // the 324f131 follow-up it is refused and changes nothing (it used to be stamped as the newest change).
+      const legacy = await S.post('/rules', R({ id: 'old' })); assert.strictEqual(legacy.status, 409); assert.strictEqual(legacy.body.legacy, true); assert.strictEqual(count(), 0);
+      const phone0 = phone + '-old'; await S.post('/subscribe', { endpoint: phone0 });
+      assert.strictEqual((await S.post('/rules', R({ id: 'old', endpoint: phone0 }))).status, 200); assert.ok(S.db.prepare("SELECT rev FROM rules WHERE id LIKE '%:old'").get().rev > 1e12); assert.strictEqual((await S.post('/rules/delete', { endpoint: phone0, id: 'old' })).status, 200); assert.strictEqual(count(), 0);
+      await S.post('/unsubscribe', { endpoint: phone0 });
       await S.post('/unsubscribe', { endpoint: phone }); assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM rules_off').get().n, 0, 'signing out takes the records with it');
     } finally { S.done(); }
   });
@@ -1139,9 +1151,9 @@ async function logger(tag, opts) {
     v = saleOf(P, { bid: 0.35, size: null, at: T - 100000 }); assert.strictEqual(v.firm, false, 'a Polymarket quote is judged by its own time, not the page\'s');
     assert.strictEqual(Core.QUOTE_MAX_MS, 90000);
     assert.strictEqual((jsApp.match(/saleOf\(x, /g) || []).length >= 3, true, 'the matchup page, the Positions card and the tap all use it');
-    assert.ok(/at: pm && has\(pm\.at\) && isFinite\(Number\(pm\.at\)\) \? Math\.min\(at, Number\(pm\.at\)\) : at, why: pm && pm\.shut \? 'shut'/.test(jsApp), 'the matchup page uses Polymarket\'s own time and book state');
+    assert.ok(/at: pm && Core\.stampMs\(pm\.at\) !== null \? Math\.min\(at \|\| Date\.now\(\), Core\.stampMs\(pm\.at\)\) : at, why: pm && pm\.shut \? 'shut'/.test(jsApp), 'the matchup page uses Polymarket\'s own time and book state');
     assert.ok(/if \(sale\.depth === 'unknown'\) \{ line\('verdict', 'the bid is ' \+ cents\(bid\) \+ ', but Kalshi has not said how many contracts it covers\./.test(jsApp) && /That is an estimate, not a price for the whole position\./.test(jsApp), 'an unverified amount is labelled as an estimate');
-    assert.ok(/var q2 = sellQuote\(x\); var s2 = saleOf\(x, q2\); var ok2 = s2\.firm && has\(s2\.bid\) && Math\.abs\(s2\.bid - bid\) < 1e-9;/.test(jsApp) && /if \(!ok2\) \{ renderJournal\(true, true\);/.test(jsApp), 'a one-tap sale is judged again at the tap');
+    assert.ok(/var q2 = sellQuote\(x\); var s2 = saleOf\(x, q2\); var ok2 = s2\.firm && has\(s2\.bid\) && Math\.abs\(s2\.bid - bid\) < 1e-9 && \(q2\.cond \|\| null\) === \(sq\.cond \|\| null\);/.test(jsApp) && /if \(!ok2\) \{ renderJournal\(true, true\);/.test(jsApp), 'a one-tap sale is judged again at the tap');
     assert.ok(/if \(cur\.d && cur\.d\.event === d\.event\) d = cur\.d;\s+var was = \{ price: st\.price, qty: st\.qty, target: st\.target, k: sideK\(\) \? st\.tk : null \}; fill\(\);/.test(jsApp) && /source: typed \? 'manual' : 'quote'/.test(jsApp) && /i\.addEventListener\('input', function \(\) \{ st\.typed\[key\] = true;/.test(jsApp), 'an untouched sheet is worked out again at Save; typed numbers are kept and marked as typed'); // marker updated: typing is now tracked per box (st.typed), and the behaviour itself is exercised in the W checks below
     assert.ok(/var third = d\.model\.live \? \[last\(d\[k\]\.name\) \+ ', model estimate'/.test(jsApp) && /var sel = cs\.tk \? Core\.sideOf\(d, cs\.tk\) : null; var k = sel \|\| \(d\.favA \? 'a' : 'b'\);/.test(jsApp) && !/\['Model estimate', pct0\(pick/.test(jsApp), 'the top summary follows the team picked and names it');
     assert.ok(/var book = Core\.buyable\(\{ bid: p\.bid, ask: p\.ask, askSize: p\.askSize \}\);/.test(jsApp), 'the calculator refuses an ask with nothing offered');

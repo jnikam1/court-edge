@@ -141,13 +141,15 @@ a.row:active { background: var(--idle-bg); }
 .mgrid .name small { font: 500 12px var(--body); color: var(--muted); margin-left: 4px; }
 .mgrid .px { text-align: right; font: 700 16px/1 var(--body); }
 .mgrid .px.none { color: var(--muted); font-weight: 500; }
+.mgrid .px.old { color: var(--muted); font-weight: 500; text-decoration: line-through; } /* the last price seen, not one to buy at now */
+.row .ctx.old { color: var(--bad); }
 .row .ctx { font-size: 13px; color: var(--muted); }
 .row .ctx b { color: var(--accent); font-weight: 600; }
 .row .ctx .inj { color: var(--ink); }
 
 /* scoreboard cells, shared by rows and the match header */
 .players { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; column-gap: 12px; row-gap: 8px; align-items: center; }
-.players .name { min-width: 0; overflow-wrap: anywhere; font: 600 18px/1.25 var(--body); }
+.players .name { min-width: 0; overflow-wrap: break-word; hyphens: auto; font: 600 18px/1.25 var(--body); } /* a name wraps between words, and only breaks inside one that is wider than its column */
 .players .name small { font: 500 12px var(--body); color: var(--muted); }
 .players .name small.at { margin-left: 4px; }
 .players .num { font: 700 17px/1 var(--body); min-width: 40px; }
@@ -181,10 +183,14 @@ a.row:active { background: var(--idle-bg); }
 .big2 > div { background: var(--idle-bg); border-radius: 8px; padding: 12px; min-width: 0; }
 .big2 .v { font: 700 28px/1.1 var(--body); }
 .big2 .l { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-.trio { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.trio div { background: var(--idle-bg); border-radius: 8px; padding: 8px 12px; min-width: 0; }
-.trio span { display: block; font-size: 12px; color: var(--muted); }
-.trio b { font: 700 17px/1.2 var(--body); }
+/* Three stat tiles side by side while each has room for its label, and one under another when it does not (a narrow
+   screen with large text, or the page zoomed). The threshold is in ems of the label's own size, so it follows the text:
+   at the normal 12px a tile needs 77px and three fit a 320px phone; at 22px it needs 141px and they stack. They used to
+   be three fixed columns, which clipped "Sportsbook fair" at larger text. */
+.trio { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 6.4em), 1fr)); gap: 8px; font-size: 12px; }
+.trio div { background: var(--idle-bg); border-radius: 8px; padding: 8px 12px; min-width: 0; font-size: inherit; overflow-wrap: break-word; }
+.trio span { display: block; font-size: 1em; color: var(--muted); }
+.trio b { font: 700 1.42em/1.2 var(--body); }
 .split { display: flex; flex-direction: column; gap: 4px; }
 .split .lab { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; }
 .split .lab span:first-child { color: var(--muted); }

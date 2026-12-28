@@ -175,12 +175,25 @@
       freshR(); var r = ruleById(id); var gone = G[id]; var want = !!r && !r.fired && !r.paused;
       var draw = function () { if (location.hash === '#alerts') renderRules(); };
       if (!sub) { if (r && (r.remote || r.sync)) { r.remote = false; r.sync = null; saveR(); } if (gone) { delete G[id]; saveG(); } done(); return; }
-      var failed = function (e) { if (e && e.status === 403) { subDead(); done(); return; } freshR(); var x = ruleById(id); if (x) { x.remote = false; x.sync = 'failed'; saveR(); } draw(); retrySync(id); done(); };
+      var failed = function (e) { if (e && e.status === 403) { subDead(); done(); return; } freshR(); var x = ruleById(id); if (x) { x.remote = false; x.sync = 'failed'; if (e && e.armed) x.syncWhy = 'armed'; else delete x.syncWhy; saveR(); } draw(); retrySync(id); done(); };
       if (r && r.fired) { done(); return; } // reached here already: the logger's copy is left to fire and push on its own
       if (!want) { // paused or removed here: switched off there, as a recorded change
-        var body = { endpoint: sub.endpoint, id: id, rev: r ? r.rev || bump(r) : gone ? gone.rev : Date.now() };
-        lg('/rules/delete', body).catch(function (e) { if (e && e.status === 403) throw e; return lg('/rules', { endpoint: body.endpoint, id: id, rev: body.rev, off: true }); }) // the same record by a second route, tried at once
-          .then(function () { freshR(); var x = ruleById(id); if (x) { x.remote = false; x.sync = null; saveR(); } if (G[id]) { delete G[id]; saveG(); } syncTries[id] = 0; draw(); done(); }).catch(failed);
+        // The logger's ANSWER decides whether it is off, not the fact that it answered. "stale, off: false" means the
+        // logger holds a newer change to this alert than the one sent and still has it armed: nothing was switched
+        // off. Shown as Paused, or dropped from the list, the alert went on being pushed. The tap is the newest thing
+        // the person did, so it is sent once more, stamped just after the change the logger named. If that is refused
+        // too, the pause stays "not confirmed" and the removal stays on record, and both are tried again.
+        var off = function (rv, again) {
+          return lg('/rules/delete', { endpoint: sub.endpoint, id: id, rev: rv }).catch(function (e) { if (e && e.status === 403) throw e; return lg('/rules', { endpoint: sub.endpoint, id: id, rev: rv, off: true }); }) // the same record by a second route, tried at once
+            .then(function (d) {
+              if (!d || !d.stale || d.off !== false) return d; // switched off, or already off there
+              var theirs = Number(d.rev);
+              if (!again && isFinite(theirs) && theirs > 0) { var nr = Math.max(Date.now(), theirs + 1); freshR(); var y = ruleById(id); if (y) { y.rev = nr; saveR(); } else if (G[id]) { G[id].rev = nr; saveG(); } return off(nr, true); }
+              var err = new Error('The alert server still has this alert switched on.'); err.armed = true; throw err;
+            });
+        };
+        off(r ? r.rev || bump(r) : gone ? gone.rev : Date.now(), false)
+          .then(function () { freshR(); var x = ruleById(id); if (x) { x.remote = false; x.sync = null; delete x.syncWhy; saveR(); } if (G[id]) { delete G[id]; saveG(); } syncTries[id] = 0; draw(); done(); }).catch(failed);
         return;
       }
       var rev = r.rev || bump(r);
@@ -188,7 +201,7 @@
         freshR(); var x = ruleById(id); syncTries[id] = 0; // it may have been changed, paused or deleted while this was on its way; the next call in line deals with that
         if (x && (x.rev || rev) === rev && !x.fired && !x.paused) {
           if (d && d.stale) { x.remote = false; x.sync = null; if (d.off) { x.paused = true; x.elsewhere = true; } else x.sync = 'conflict'; } // the logger holds a newer change than this copy: it stands
-          else { x.remote = true; x.sync = null; delete x.elsewhere; }
+          else { x.remote = true; x.sync = null; delete x.elsewhere; delete x.syncWhy; }
           saveR();
         }
         draw(); done();
@@ -226,9 +239,10 @@
   }
 
   function dropRule(id) {
-    freshR(); var r = ruleById(id); R = R.filter(function (x) { return x.id !== id; }); saveR();
+    freshR(); var r = ruleById(id); var before = R; R = R.filter(function (x) { return x.id !== id; });
+    if (saveR() === false) { R = before; return false; } // the device did not keep the removal: the alert is still here, and nothing is sent that would switch it off there
     G[id] = { rev: Math.max(Date.now(), ((r && r.rev) || 0) + 1), t: nowS() }; saveG(); // the removal is itself a recorded change, kept until the logger confirms it
-    syncRule(id); // removed there too, after anything already on its way for it
+    syncRule(id); return true; // removed there too, after anything already on its way for it
   }
   // Current prices for a set of events, from the same lists the Discover tab uses.
   // by: the latest row for each matchup. seen: when that row was received. A refresh that fails changes neither, so the
@@ -242,8 +256,16 @@
   // An answer older than one already taken for the same feed is refused whole (false): answers do not always arrive in
   // the order they were built, and a ten-minute-old 86c was replacing a fresh 26c under a timestamp that still said "now".
   function takeList(feed, list, asOf) {
-    var now = Date.now(); var had = {}; var src = asOf ? Date.parse(asOf) : NaN; var at = isFinite(src) ? Math.min(now, src) : now; // the older of when the server built it and when it arrived
-    if (!Q.src) Q.src = {}; if (Q.src[feed] && at < Q.src[feed]) return false;
+    var now = Date.now(); var had = {}; var src = Core.stampMs(asOf); var none = asOf === undefined || asOf === null;
+    var at = src !== null ? Math.min(now, src) : none ? now : null; // the older of when the server built it and when it arrived
+    if (!Q.src) Q.src = {};
+    // A list whose time is there but cannot be read cannot be placed in time. It used to be stamped "now". Its rows are
+    // kept so the list can be shown, but with no time: nothing reads them as a current price, and they never replace
+    // a row whose time is known. The answer is null: taken, age unknown. (A list that carries no time at all is dated
+    // by when it arrived, as it always was: this app's own server stamps every list, so that is a list from somewhere
+    // that never did.)
+    if (at === null) { list.forEach(function (m) { if (!m || !m.event || Q.seen[m.event]) return; Q.by[m.event] = m; Q.seen[m.event] = 0; }); return null; }
+    if (Q.src[feed] && at < Q.src[feed]) return false;
     list.forEach(function (m) { if (!m || !m.event) return; had[m.event] = 1; if (Q.seen[m.event] && Q.seen[m.event] > at) return; Q.by[m.event] = m; Q.seen[m.event] = at; }); // a row already held from a newer answer (the matchup's own page) stays
     Object.keys(Q.by).forEach(function (ev) { if (feedOf(ev) === feed && !had[ev]) { delete Q.by[ev]; delete Q.seen[ev]; } });
     Q.at[feed] = now; Q.src[feed] = at; return at;
@@ -251,7 +273,7 @@
   // One matchup's own page is a quote too, and usually the newest one. It goes into the same store, under the same
   // rule: never over something newer. Only the two sides and the state are taken; the list row keeps everything else.
   function takeOne(d) {
-    if (!d || !d.event || !d.a || !d.b) return; var now = Date.now(); var src = d.asOf ? Date.parse(d.asOf) : NaN; var at = isFinite(src) ? Math.min(now, src) : now;
+    if (!d || !d.event || !d.a || !d.b) return; var now = Date.now(); var src = Core.stampMs(d.asOf); if (src === null) return; var at = Math.min(now, src); // a page that does not say when it was read is not a quote
     if (Q.seen[d.event] && Q.seen[d.event] > at) return;
     Q.by[d.event] = Object.assign({}, Q.by[d.event] || { event: d.event }, { a: d.a, b: d.b, state: d.state }); Q.seen[d.event] = at;
   }
@@ -263,9 +285,17 @@
     // A held position also reads its matchup: the model's live estimate, and the Polymarket quote (which has no list feed here).
     // Both are stored with the market tickers of that answer, so they are read for the right team whichever way round it came.
     (pmEvents || []).forEach(function (ev) { calls.push(get(detailUrl(ev)).then(function (d) { var pm = d.pm || d.polymarket; var ta = d.a && d.a.ticker, tb = d.b && d.b.ticker;
-      var got = Date.now(); var built = d.asOf ? Date.parse(d.asOf) : NaN; var at = isFinite(built) ? Math.min(got, built) : got; // the older of when the server built it and when it arrived
-      var pat = pm && has(pm.at) && isFinite(Number(pm.at)) ? Math.min(at, Number(pm.at)) : at;                                   // Polymarket's own answer can be older still
-      Q.pm[ev] = { bid: pm && pm.bid ? pm.bid : null, a: ta, b: tb, t: pat }; Q.dt[ev] = { model: d.model && d.model.live && has(d.model.live.a) ? d.model.live.a : null, a: ta, b: tb, t: at }; }).catch(function () {})); });
+      var got = Date.now(); var built = Core.stampMs(d.asOf); var at = built === null ? 0 : Math.min(got, built); // the older of when the server built it and when it arrived. No readable time: 0, which nothing takes for current
+      var own = pm ? Core.stampMs(pm.at) : null; var pat = own !== null ? (at ? Math.min(at, own) : Math.min(got, own)) : at; // Polymarket's own answer can be older still
+      // One snapshot per matchup, and it says WHICH Polymarket market it is (cond, the condition id), when it was true
+      // (t), when it arrived (got) and whether that market can be traded. Two rules on the way in:
+      //  - never backwards: an answer older than the one held for the same market is dropped. A minute-old 86c bid was
+      //    replacing a three-second-old 26c one, and a sale was recorded at it.
+      //  - a different market is a different snapshot: it replaces the old one whole, and a position bought on the old
+      //    market finds no price in it (sellQuote).
+      var cond = pm && pm.cond ? String(pm.cond) : null; var held = Q.pm[ev];
+      if (!(held && held.cond === cond && held.t > pat)) Q.pm[ev] = { cond: cond, bid: pm && pm.bid ? pm.bid : null, a: ta, b: tb, t: pat, got: got, shut: !!(pm && pm.shut), crossed: !!(pm && pm.crossed) };
+      if (!(Q.dt[ev] && Q.dt[ev].t > at)) Q.dt[ev] = { model: d.model && d.model.live && has(d.model.live.a) ? d.model.live.a : null, a: ta, b: tb, t: at }; }).catch(function () {})); });
     return Promise.all(calls).then(function () { Q.t = Date.now(); return Q.by; });
   }
   // While the app is open, check price alerts here too, so the banner shows without waiting for the logger's minute.
@@ -281,7 +311,8 @@
         if (Q.seen[r.event] < (r.rev || (r.created || 0) * 1000)) return;
         var k = sideNow(r, m); var s = k && m[k]; if (!s) return; if (ruleHit(r, s)) { r.fired = nowS(); hit.push(r); } });
       if (!hit.length) return;
-      saveR(); mine += hit.length; // shown even if the device could not store it badge(); if (al.sound) beep();
+      saveR(); // shown even if the device could not store it
+      mine += hit.length; badge(); if (al.sound) beep();
       say(ruleText(hit[0]), hit[0].title + (hit.length > 1 ? ', and ' + (hit.length - 1) + ' more' : '') + '. Tap to open.', hit.length > 1 ? '#alerts' : '#m=' + encodeURIComponent(hit[0].event));
       if (location.hash === '#alerts') renderRules();
     });
@@ -324,15 +355,15 @@
       var id = r.id; var c = el('div', 'card'); var top = el('div', 'top'); var a = el('a', 'lnk'); a.href = '#m=' + encodeURIComponent(r.event); a.appendChild(el('b', '', ruleText(r)));
       add(top, a, el('span', 'chip' + (r.fired ? (r.gone ? '' : ' good') : ''), chipOf(r)));
       add(c, top, el('div', 'small', r.title + ' · set ' + ago(r.created)));
-      if (!r.fired && r.sync === 'failed') { var w = el('div', 'flag'); add(w, icon('alert'), el('span', '', r.paused ? 'The alert server could not be reached, so this alert may still be pushed. Trying again.' : 'The alert server could not be reached, so this alert is only checked while the app is open. Trying again.')); c.appendChild(w); }
+      if (!r.fired && r.sync === 'failed') { var w = el('div', 'flag'); add(w, icon('alert'), el('span', '', r.paused && r.syncWhy === 'armed' ? 'The alert server holds a newer change to this alert and still has it switched on, so it may still be pushed. Trying again.' : r.paused ? 'The alert server could not be reached, so this alert may still be pushed. Trying again.' : 'The alert server could not be reached, so this alert is only checked while the app is open. Trying again.')); c.appendChild(w); }
       if (!r.fired && r.paused && r.elsewhere) c.appendChild(el('div', 'small', 'Switched off from another tab or device. Tap Resume to turn it back on.'));
       var seg = el('div', 'seg'); var btn = function (label, fn) { var x = el('button', '', label); x.type = 'button'; x.addEventListener('click', fn); seg.appendChild(x); };
       // Each button acts on the alert as the shared storage has it at the moment of the tap, found again by id.
       if (!r.fired) {
         btn('Edit', function () { freshR(); var now = ruleById(id); if (!now) { renderRules(); return; } alertSheet(Q.by[now.event] || ruleStub(now), now); });
-        btn(r.paused ? 'Resume' : 'Pause', function () { var to = !r.paused; changeRule(id, function (x) { x.paused = to; delete x.elsewhere; }); renderRules(); refreshMarks(); });
+        btn(r.paused ? 'Resume' : 'Pause', function () { var to = !r.paused; if (!changeRule(id, function (x) { x.paused = to; delete x.elsewhere; delete x.syncWhy; }) && ruleById(id)) say('Not saved', STORE_FAIL); renderRules(); refreshMarks(); });
       }
-      btn('Delete', function () { dropRule(id); renderRules(); refreshMarks(); });
+      btn('Delete', function () { if (dropRule(id) === false) say('Not saved', STORE_FAIL); renderRules(); refreshMarks(); });
       if (r.fired && !r.gone) { var again = el('button', '', 'Set again'); again.type = 'button'; again.addEventListener('click', function () { changeRule(id, function (x) { x.fired = null; x.created = nowS(); }); renderRules(); }); seg.appendChild(again); }
       c.appendChild(seg); return c;
     };
@@ -402,67 +433,88 @@
     // needed. Held as 'a' or 'b', a sheet opened on Denver saved Kansas City after a refresh with both asks at 51c.
     // typed: which boxes hold something the person typed. Each box is judged on its own: a typed target does not make
     // the entry price "theirs", and a price nobody typed is always the app's suggestion from the latest quote.
-    var st = { venue: 'kalshi', tk: d[side0].ticker || null, side: side0, price: null, qty: null, target: null, stop: null, alert: true, typed: {}, why: null, note: null, done: false };
+    // fill: how the order filled. 'take' crossed to the ask and paid the taker fee. 'rest' was a resting order that
+    // somebody sold into: it fills at the price it rested at, and pays the maker fee where the market charges one and
+    // nothing where it does not. The sheet starts in the mode the calculator is in, so a position planned as a resting
+    // order is not recorded at the ask with a taker fee on top.
+    var st = { venue: 'kalshi', tk: d[side0].ticker || null, side: side0, price: null, qty: null, target: null, stop: null, alert: true, typed: {}, why: null, note: null, done: false, fill: cs.mode === 'rest' ? 'rest' : 'take' };
     var sideK = function () { return st.tk ? Core.sideOf(d, st.tk) : st.side; }; // null: that market is not one of the two listed here now
     var px = function (p) { return Core.onCent(p) ? cents(p) : c1(p); };
     // What buying one side costs right now, if there is an offer that could be taken: current, inside 0 to 100c, with
     // something offered at it, not under the bid, and on the whole-cent grid this journal keeps. Otherwise why not.
     var entryOf = function (k) {
-      if (staleD(d)) return { ok: false, why: 'the prices here are ' + agoMs(ageOfD(d)) + ' old' };
+      if (staleD(d)) return { ok: false, why: oldD(d) };
       if (st.venue === 'kalshi') { var e = Core.entry({ bid: d[k].bid, ask: d[k].ask, askSize: d[k].askSize });
-        return e.ok ? { ok: true, ask: e.ask, size: e.size, at: d.asOf && isFinite(Date.parse(d.asOf)) ? Math.min(Date.now(), Date.parse(d.asOf)) : Date.now() } : { ok: false, why: e.why === 'crossed' ? 'the quote is crossed (bid above ask)' : e.why === 'empty' ? 'nothing is offered at the ask right now' : e.why === 'grid' ? 'Kalshi is quoting ' + c1(e.ask) + ' for this market, a fraction of a cent, and this journal keeps whole cents' : 'there is no ask right now' }; }
+        return e.ok ? { ok: true, ask: e.ask, size: e.size, at: Math.min(Date.now(), Core.stampMs(d.asOf)) } : { ok: false, why: e.why === 'crossed' ? 'the quote is crossed (bid above ask)' : e.why === 'empty' ? 'nothing is offered at the ask right now' : e.why === 'grid' ? 'Kalshi is quoting ' + c1(e.ask) + ' for this market, a fraction of a cent, and this journal keeps whole cents' : 'there is no ask right now' }; }
       var pm = pmOf(); if (!pm) return { ok: false, why: 'Polymarket does not list this matchup right now' };
       if (pm.shut) return { ok: false, why: 'Polymarket has closed this market to trading' };
       if (pm.crossed) return { ok: false, why: 'the Polymarket book is crossed (bid above ask)' };
-      var pat = has(pm.at) && isFinite(Number(pm.at)) ? Number(pm.at) : d.asOf && isFinite(Date.parse(d.asOf)) ? Date.parse(d.asOf) : null; // Polymarket's own answer can be older than the page that carries it
-      if (pat !== null && Date.now() - pat > QUOTE_MAX) return { ok: false, why: 'the Polymarket price is ' + agoMs(Date.now() - pat) + ' old' };
+      var pat = Core.stampMs(pm.at) !== null ? Math.min(Core.stampMs(pm.at), Core.stampMs(d.asOf)) : Core.stampMs(d.asOf); // Polymarket's own answer can be older than the page that carries it
+      if (Date.now() - pat > QUOTE_MAX) return { ok: false, why: 'the Polymarket price is ' + agoMs(Date.now() - pat) + ' old' };
       // The price to BUY this outcome: its own best ask, or (the same book seen from the other side) one minus the
       // other outcome's bid. Never the last traded price, which nobody is offering.
       var n = k === 'a' ? 0 : 1; var ask = pm.ask && has(pm.ask[n]) ? pm.ask[n] : pm.bid && has(pm.bid[1 - n]) ? Math.round((1 - pm.bid[1 - n]) * 1000) / 1000 : null;
       if (!has(ask) || !(ask > 0 && ask < 1)) return { ok: false, why: 'Polymarket has no price to buy this side at right now' };
       if (!Core.onCent(ask)) return { ok: false, why: 'Polymarket is quoting ' + c1(ask) + ', a fraction of a cent, and this journal keeps whole cents' };
-      return { ok: true, ask: ask, size: null, at: pat !== null ? Math.min(Date.now(), pat) : Date.now() };
+      return { ok: true, ask: ask, size: null, at: Math.min(Date.now(), pat) };
     };
-    var feeFor = function (p, n) { return feeAt(st.venue, p, n, d.feeMult); };
+    var resting = function () { return st.venue === 'kalshi' && st.fill === 'rest'; };
+    var feeFor = function (p, n) { return resting() ? (d.makerFee ? makerFee(p, n, d.feeMult) : 0) : feeAt(st.venue, p, n, d.feeMult); };
     // The app's suggestion for every box nobody has typed in, from the matchup as it is now.
     var fill = function () {
       var k = sideK(); st.note = null; st.q = null;
       if (!k) { st.why = 'the market this sheet was opened on is no longer one of the two listed here'; if (!st.typed.price) st.price = null; if (!st.typed.qty) st.qty = null; if (!st.typed.target) st.target = null; return; }
       st.side = k; var e = entryOf(k); st.why = e.ok ? null : e.why; st.q = e.ok ? e : null;
-      if (!st.typed.price) st.price = e.ok ? e.ask : null;
+      // A resting order has no quote to be filled in from: its price is where it would rest (a cent above the bid, short
+      // of the ask), a suggestion for the box, and the record is "entered by hand" whatever is typed over it.
+      if (resting()) { var rp = staleD(d) ? null : restPrice(d[k]); st.q = null; st.why = has(rp) && Core.onCent(rp) ? null : staleD(d) ? oldD(d) : 'there is no bid to rest an order above'; e = { ok: false }; if (!st.typed.price) st.price = has(rp) && Core.onCent(rp) && rp > 0 && rp < 1 ? rp : null; }
+      else if (!st.typed.price) st.price = e.ok ? e.ask : null;
       if (!st.typed.qty) {
         st.qty = null;
         if (has(st.price) && st.price > 0 && st.price < 1) {
           if (!(cs.stake > 0)) st.note = 'Your budget in the calculator is $0, so no size is suggested. Type how many contracts.'; // it used to become $100 without saying so
           else { var n = Core.contractsFor(cs.stake, st.price, st.venue === 'kalshi' ? feeFor : null);
             if (n < 1) st.note = 'Your ' + money(cs.stake) + ' budget does not cover one contract with its fee. Type how many contracts.';
-            else if (!st.typed.price && e.ok && has(e.size) && n > Math.floor(e.size)) { st.qty = Math.max(1, Math.floor(e.size)); st.note = 'Only ' + Math.floor(e.size) + ' ' + (Math.floor(e.size) === 1 ? 'contract is' : 'contracts are') + ' offered at ' + cents(st.price) + ' right now, so the suggested size stops there. Your ' + money(cs.stake) + ' budget would cover ' + n + '; the other ' + (n - Math.floor(e.size)) + ' would fill at a higher price, not shown here.'; }
-            else { st.qty = n; if (!st.typed.price && st.venue === 'kalshi' && e.ok && !has(e.size)) st.note = 'Kalshi has not said how many contracts are offered at ' + cents(st.price) + ', so ' + n + ' at that price is an estimate.'; else if (st.venue !== 'kalshi' && !st.typed.price) st.note = 'Polymarket does not say how many are offered at ' + cents(st.price) + ', so the size is an estimate.'; }
+            else if (!st.typed.price && e.ok && has(e.size) && n > Math.floor(e.size)) { st.qty = Math.floor(e.size); st.note = 'Only ' + Math.floor(e.size) + ' ' + (Math.floor(e.size) === 1 ? 'contract is' : 'contracts are') + ' offered at ' + cents(st.price) + ' right now, so the suggested size stops there. Your ' + money(cs.stake) + ' budget would cover ' + n + '; the other ' + (n - Math.floor(e.size)) + ' would fill at a higher price, not shown here.'; }
+            else { st.qty = n; if (resting()) st.note = 'A resting order fills only if somebody sells to you. Record it here once it has, at the price it filled at.' + (d.makerFee ? ' This market charges the smaller resting-order fee, which is counted below.' : ' No fee is counted for a resting order on this market.'); else if (!st.typed.price && st.venue === 'kalshi' && e.ok && !has(e.size)) st.note = 'Kalshi has not said how many contracts are offered at ' + cents(st.price) + ', so ' + n + ' at that price is an estimate.'; else if (st.venue !== 'kalshi' && !st.typed.price) st.note = 'Polymarket does not say how many are offered at ' + cents(st.price) + ', so the size is an estimate.'; }
           }
         }
       }
       if (!st.typed.target) st.target = has(st.price) && st.price > 0 && st.price < 0.99 ? defTarget(st.price) : null;
     }; fill();
+    // The price, size, fee and total of the record as the boxes stand, or null when they do not make one.
+    var recordOf = function () {
+      if (!has(st.price) || !has(st.qty) || !(st.price >= 0.01 && st.price <= 0.99) || !(st.qty >= 1) || Math.floor(st.qty) !== st.qty) return null;
+      var fee = feeFor(st.price, st.qty); return { price: st.price, qty: st.qty, fee: fee, cost: st.qty * st.price + fee };
+    };
     var draw = function () {
       var box = sheetShell('Track a position', titleOf(d)); var k = sideK();
       var pickRow = function (label, opts, cur, set) { var w = el('div'); w.appendChild(el('div', 'flabel', label)); var g = el('div', 'seg'); g.setAttribute('role', 'group'); g.setAttribute('aria-label', label); opts.forEach(function (o) { var x = el('button', '', o[1]); x.type = 'button'; x.setAttribute('aria-pressed', String(cur === o[0])); x.addEventListener('click', function () { set(o[0]); st.typed = {}; st.stop = null; fill(); draw(); }); g.appendChild(x); }); w.appendChild(g); return w; }; // a new venue or team is a new suggestion: nothing typed carries over
       if (pmOk) box.appendChild(pickRow('Venue', [['kalshi', 'Kalshi'], ['polymarket', 'Polymarket']], st.venue, function (v) { st.venue = v; }));
+      if (st.venue === 'kalshi') box.appendChild(pickRow('How it filled', [['take', 'Took the ask'], ['rest', 'Resting order filled']], st.fill, function (v) { st.fill = v; }));
       box.appendChild(pickRow('Outcome', ['a', 'b'].map(function (q) { var e = entryOf(q); return [q, last(d[q].name) + ' to win' + (e.ok ? ' · ' + cents(e.ask) : '')]; }), k, function (v) { st.side = v; st.tk = d[v].ticker || null; }));
-      if (st.why && !st.typed.price) box.appendChild(el('div', 'small', 'No price is filled in because ' + st.why + '. Enter the price you paid and how many contracts.'));
-      if (st.note) box.appendChild(el('div', 'small', st.note));
+      // The two notes above the boxes are rewritten with the total on every keystroke (paintSum), so a note about the
+      // suggested price ("only 2 are offered at 27c") does not stay on the sheet beside a price somebody has typed over it.
+      var whyLine = el('div', 'small'); var noteLine = el('div', 'small'); add(box, whyLine, noteLine);
+      var paintNotes = function () { var w = st.why && !st.typed.price ? 'No price is filled in because ' + st.why + '. Enter the price you paid and how many contracts.' : ''; whyLine.textContent = w; whyLine.hidden = !w; noteLine.textContent = st.note || ''; noteLine.hidden = !st.note; };
       var boxes = {};
+      // What the record will say, before it is saved: contracts, fee and total, from the numbers in the boxes NOW. It
+      // is worked out by the same function Save uses (recordOf) and rewritten on every keystroke, so the total on the
+      // screen is the total that is stored. It was drawn once: with 23 typed over 27 it still read "2 at 27c is $0.57"
+      // while Save stored 206 contracts for $49.94.
+      var sumLine = el('div', 'small'); sumLine.setAttribute('aria-live', 'polite');
+      var paintSum = function () { paintNotes(); var rec = recordOf(); sumLine.textContent = rec ? rec.qty + ' at ' + cents(rec.price) + ' is ' + money(rec.qty * rec.price) + (st.venue === 'kalshi' ? (rec.fee > 0 ? ' plus a ' + money(rec.fee) + (resting() ? ' resting-order' : '') + ' fee: ' : ', no fee: ') + money(rec.cost) + ' in all.' : '. Polymarket fees are not included.') : 'Enter a price and a number of contracts to see the total.'; };
       var num = function (key, label, val, set, min, max, opt) { var f = el('label', 'field', label); var i = el('input'); i.type = 'number'; i.inputMode = 'numeric'; i.min = String(min); i.max = String(max); i.value = has(val) ? String(val) : ''; if (opt) i.placeholder = 'None'; boxes[key] = i;
         i.addEventListener('input', function () { st.typed[key] = true; var v = parseFloat(i.value); if (opt && i.value === '') set(null); else if (isFinite(v) && v >= min && v <= max) set(v); else set(undefined); // undefined: the box holds something that is not a usable number
           // A typed price changes what the untyped boxes should suggest. They are updated in place, not redrawn, so the box being typed in keeps its focus.
-          if (key === 'price') { fill(); if (!st.typed.qty) boxes.qty.value = has(st.qty) ? String(st.qty) : ''; if (!st.typed.target) boxes.target.value = has(st.target) ? String(Math.round(st.target * 100)) : ''; } });
+          if (key === 'price') { fill(); if (!st.typed.qty) boxes.qty.value = has(st.qty) ? String(st.qty) : ''; if (!st.typed.target) boxes.target.value = has(st.target) ? String(Math.round(st.target * 100)) : ''; }
+          paintSum(); });
         f.appendChild(i); return f; };
       var grid = el('div', 'fgrid');
       add(grid, num('price', 'Entry price, ¢', has(st.price) ? Math.round(st.price * 100) : null, function (v) { st.price = v === undefined ? undefined : Math.round(v) === v ? v / 100 : undefined; }, 1, 99), num('qty', 'Contracts', st.qty, function (v) { st.qty = v === undefined ? undefined : Math.floor(v); }, 1, 1000000),
         num('target', 'Target, ¢ (optional)', has(st.target) ? Math.round(st.target * 100) : null, function (v) { st.target = v === undefined ? undefined : has(v) ? v / 100 : null; }, 2, 99, true), num('stop', 'Stop, ¢ (optional)', has(st.stop) ? Math.round(st.stop * 100) : null, function (v) { st.stop = v === undefined ? undefined : has(v) ? v / 100 : null; }, 1, 98, true));
       box.appendChild(grid);
-      // What the record will say, before it is saved: contracts, fee and total.
-      if (has(st.price) && has(st.qty) && st.price > 0 && st.price < 1 && st.qty >= 1) { var f0 = feeFor(st.price, st.qty); box.appendChild(el('div', 'small', st.qty + ' at ' + cents(st.price) + ' is ' + money(st.qty * st.price) + (st.venue === 'kalshi' ? ' plus a ' + money(f0) + ' fee: ' + money(st.qty * st.price + f0) + ' in all.' : '. Polymarket fees are not included.'))); }
-      if (cs.mode === 'rest') box.appendChild(el('div', 'small', 'The calculator is set to rest an order. An order that is resting has not filled: record it here once it does, at the price it filled at.'));
+      box.appendChild(sumLine); paintSum();
       if (st.venue === 'kalshi') { var al2 = el('div', 'seg'); var tg = el('button', '', 'Alert me at the target and the stop'); tg.type = 'button'; tg.setAttribute('aria-pressed', String(st.alert)); tg.addEventListener('click', function () { st.alert = !st.alert; tg.setAttribute('aria-pressed', String(st.alert)); }); al2.appendChild(tg); box.appendChild(al2); }
       var go = el('button', 'go pri', 'Save position'); go.type = 'button';
       go.addEventListener('click', function () {
@@ -477,16 +529,20 @@
         var moved = function (a, b) { return has(a) !== has(b) || (has(a) && Math.abs(a - b) > 1e-9); };
         if ((!st.typed.price && moved(was.price, st.price)) || (!st.typed.qty && moved(was.qty, st.qty)) || (!st.typed.target && moved(was.target, st.target))) {
           draw(); say(!has(st.price) ? 'That price has gone' : moved(was.price, st.price) ? 'The price has moved' : 'The numbers have changed', !has(st.price) ? 'Enter the price you paid and how many contracts.' : moved(was.price, st.price) ? 'It was ' + cents(was.price) + ' when this opened and is ' + cents(st.price) + ' now. Check the numbers and tap Save again.' : 'The suggested size or target changed with the market. Check the numbers and tap Save again.'); return; }
-        if (!has(st.price) || !has(st.qty) || st.target === undefined || st.stop === undefined || !(st.price >= 0.01 && st.price <= 0.99) || !(st.qty >= 1) || Math.floor(st.qty) !== st.qty) { say('Check the numbers', 'Entry price is a whole number of cents from 1 to 99, and contracts is a whole number of 1 or more. Target and stop can be left empty.'); return; }
+        var rec = recordOf();
+        if (!rec || st.target === undefined || st.stop === undefined) { say('Check the numbers', 'Entry price is a whole number of cents from 1 to 99, and contracts is a whole number of 1 or more. Target and stop can be left empty.'); return; }
         if (has(st.target) && st.target <= st.price) { say('Check the target', 'The target has to be above the entry price.'); return; }
         if (has(st.stop) && st.stop >= st.price) { say('Check the stop', 'The stop has to be below the entry price.'); return; }
-        var k2 = sideK(); var typed = !!(st.typed.price || st.typed.qty); var pm2 = pmOf(); var fee = feeFor(st.price, st.qty);
-        var x = { id: Date.now(), t: nowS(), venue: st.venue, source: typed ? 'manual' : 'quote', quoteAt: typed || !st.q ? null : Math.floor(st.q.at / 1000), offered: typed || !st.q || !has(st.q.size) ? null : st.q.size, event: d.event, ticker: st.tk || d[k2].ticker, title: titleOf(d), side: k2, name: d[k2].name, price: st.price, qty: st.qty, fee: fee, cost: st.qty * st.price + fee, fm: st.venue === 'kalshi' && has(d.feeMult) && d.feeMult !== 1 ? d.feeMult : undefined,
+        // A quantity prefilled from a quote never goes past what that quote offered. (Half a contract offered used to prefill one.)
+        if (!st.typed.price && !st.typed.qty && st.q && has(st.q.size) && rec.qty > Math.floor(st.q.size)) { fill(); draw(); say('Check the size', 'Only ' + Math.floor(st.q ? st.q.size : 0) + ' are offered at that price now.'); return; }
+        var k2 = sideK(); var typed = !!(st.typed.price || st.typed.qty) || resting(); var pm2 = pmOf(); var fee = rec.fee;
+        var x = { id: Date.now(), t: nowS(), venue: st.venue, source: typed ? 'manual' : 'quote', quoteAt: typed || !st.q ? null : Math.floor(st.q.at / 1000), offered: typed || !st.q || !has(st.q.size) ? null : st.q.size, event: d.event, ticker: st.tk || d[k2].ticker, title: titleOf(d), side: k2, name: d[k2].name, price: rec.price, qty: rec.qty, fee: fee, cost: rec.cost, filled: st.venue === 'kalshi' ? st.fill : undefined, fm: st.venue === 'kalshi' && has(d.feeMult) && d.feeMult !== 1 ? d.feeMult : undefined,
           cond: st.venue === 'polymarket' && pm2 ? pm2.cond || null : undefined, target: st.target, stop: st.stop, read: d.read ? d.read.level : 'none', readTitle: d.read ? d.read.title : '', fair: d.model && d.model.live ? (k2 === 'a' ? d.model.live.a : 1 - d.model.live.a) : null, status: 'open', exit: null };
         freshJ(); J.unshift(x);
         if (saveJ() === false) { J = J.filter(function (y) { return y !== x; }); say('Not saved', STORE_FAIL); return; } // the device did not keep it: no "tracked", and no alerts for a position that is not there
         st.done = true; var set = []; var lost = false;
         if (st.venue === 'kalshi' && st.alert) { if (has(st.target)) { if (addRule(d, k2, 'bid>=', st.target, x.id)) set.push(cents(st.target)); else lost = true; } if (has(st.stop)) { if (addRule(d, k2, 'bid<=', st.stop, x.id)) set.push(cents(st.stop)); else lost = true; } }
+        if (lost) { x.alertsOwed = true; saveJ(); } // on record with the position, so the alert is made the next time the device has room (mendAlerts)
         closeSheet(); say('Position tracked', last(x.name) + ', ' + x.qty + ' at ' + cents(x.price) + ' on ' + VENUES[st.venue] + (set.length ? '. Alerts at ' + set.join(' and ') : '') + (lost ? '. An alert could not be kept on this device.' : '') + '.', '#positions'); refreshMarks(); if (cur.d) calcOut(cur.d); if (location.hash === '#positions') renderJournal(true, true);
       });
       add(box, go, el('div', 'small', 'This is a record you keep on this device. It does not place, change or cancel any order on ' + VENUES[st.venue] + '.' + (st.venue === 'polymarket' ? ' Polymarket fees are not included, and alerts only watch Kalshi prices.' : '')));
@@ -519,7 +575,14 @@
         var c = el('div', 'card'); var top = el('div', 'top'); var rm = el('button', 'go', 'Remove'); rm.type = 'button'; rm.addEventListener('click', function () { toggleWatch(e, ''); loadWatch(); });
         add(top, el('b', '', W[e].title || e), rm); add(c, top, el('div', 'small', 'Finished, or no longer listed on Kalshi.')); box.appendChild(c);
       });
-      var s = $('waStatus'); s.replaceChildren(); add(s, document.createTextNode('Updated '), el('b', '', new Date().toLocaleTimeString()), document.createTextNode(' · ' + evs.length + ' saved · refreshes every 15s'));
+      // "Updated" is when the prices on the screen were true (the oldest of the saved matchups' own times), not when
+      // this was drawn: after a failed refresh it used to move on to the present over ten-minute-old prices.
+      var times = evs.map(function (e) { return by[e] ? Q.seen[e] || 0 : null; }).filter(function (t) { return t !== null; }); var oldest = times.length ? Math.min.apply(null, times) : null;
+      var s = $('waStatus'); s.replaceChildren();
+      if (oldest === null) s.appendChild(document.createTextNode(evs.length + ' saved · refreshes every 15s'));
+      else if (!oldest) add(s, el('span', 'err', 'These prices have no time on them, so they are not current.'), document.createTextNode(' · ' + evs.length + ' saved · trying again every 15s'));
+      else { add(s, document.createTextNode('Prices from '), el('b', '', new Date(oldest).toLocaleTimeString()), document.createTextNode(' · ' + evs.length + ' saved · refreshes every 15s'));
+        if (Date.now() - oldest > QUOTE_MAX) s.appendChild(el('span', 'err', ' · ' + agoMs(Date.now() - oldest) + ' old: could not refresh, trying again')); }
     });
   }
 
@@ -533,10 +596,15 @@
       var p = m[k]; var nm = el('span', 'name');
       if (o.srv === k) { var dot = el('i', 'srv'); dot.setAttribute('role', 'img'); dot.setAttribute('aria-label', 'Serving'); nm.appendChild(dot); }
       nm.appendChild(document.createTextNode(p.name)); if (o.sub && o.sub[i]) nm.appendChild(el('small', '', o.sub[i]));
-      var px = el('span', 'px' + (has(p.ask) ? '' : ' none'), has(p.ask) ? cents(p.ask) : '–'); px.setAttribute('aria-label', has(p.ask) ? 'Buy ' + p.name + ' at ' + Math.round(p.ask * 100) + ' cents' : 'No price for ' + p.name);
+      // The price is offered as one to buy at only while it is current. A row the app could not refresh keeps its last
+      // price on the screen, greyed, and says how old it is; a row whose time is not known says that.
+      var seenAt = Q.seen[m.event]; var ageR = seenAt ? Date.now() - seenAt : null; var old = seenAt !== undefined && (ageR === null || ageR > QUOTE_MAX);
+      var px = el('span', 'px' + (has(p.ask) ? (old ? ' old' : '') : ' none'), has(p.ask) ? cents(p.ask) : '–');
+      px.setAttribute('aria-label', !has(p.ask) ? 'No price for ' + p.name : old ? 'Last price for ' + p.name + ' was ' + Math.round(p.ask * 100) + ' cents, ' + (ageR === null ? 'age not known' : agoMs(ageR) + ' ago') + '. Not a current price.' : 'Buy ' + p.name + ' at ' + Math.round(p.ask * 100) + ' cents');
+      if (old && i === 0) o.oldNote = ageR === null ? 'Prices here have no time on them, so they are not current prices.' : 'Prices are ' + agoMs(ageR) + ' old and could not be refreshed.';
       add(g, nm, o.cells ? o.cells[i] : el('span', 'sets'), px);
     });
-    add(c, top, g, o.ctx || null); return c;
+    add(c, top, g, o.ctx || null); if (o.oldNote) c.appendChild(el('div', 'ctx old', o.oldNote)); return c;
   }
   function card(m) { // tennis
     var live = m.state !== 'upcoming'; var sets = m.pm && m.pm.live ? m.pm.sets : null; var f = live ? feedFor(m, sets) : null;
@@ -547,7 +615,7 @@
     return wrapCard(matchRow(m, { lg: m.tournament || m.tourLabel || m.tour || 'Tennis', st: st, live: live && m.state !== 'closing', cells: cells, srv: f ? f.server : null, sub: !sets && m.set1 && m.set1.winner ? [m.set1.winner === 'a' ? 'won set 1' : '', m.set1.winner === 'b' ? 'won set 1' : ''] : null, ctx: ctx }), m);
   }
   function gState(m) {
-    if (m.league === 'ufc' && m.state === 'upcoming') return m.when || 'Upcoming';
+    if (m.league === 'ufc' && m.state === 'upcoming') return m.nearCertain ? 'Priced as decided, not confirmed' : m.when || 'Upcoming'; // a 97c bid is a price: the bout is over when Kalshi or the scoreboard says so
     if (m.state === 'live') return m.text || 'In play';
     if (m.state === 'closing') return 'Final · settling';
     return m.start ? day(m.start) + ' ' + clock(m.start) : 'Not started';
@@ -829,15 +897,15 @@
   // the app's read. The age keeps counting between refreshes, and a quote the app could not refresh says so.
   function quoteStrip(d) {
     var box = $('dQuote'); if (!box || !d) return; box.replaceChildren(); var k = (cs.tk && Core.sideOf(d, cs.tk)) || cs.side || 'a'; var sd = d[k]; if (!sd) return;
-    var sell = Core.sellable({ bid: sd.bid, ask: sd.ask, size: sd.bidSize }); var buy = Core.buyable({ bid: sd.bid, ask: sd.ask, askSize: sd.askSize }); var at = d.asOf ? Date.parse(d.asOf) : Date.now();
+    var sell = Core.sellable({ bid: sd.bid, ask: sd.ask, size: sd.bidSize }); var buy = Core.buyable({ bid: sd.bid, ask: sd.ask, askSize: sd.askSize }); var at = Core.stampMs(d.asOf);
     box.appendChild(el('b', '', last(sd.name) + ' on Kalshi'));
     box.appendChild(el('div', 'small', 'Read: ' + (d.read && d.read.title ? d.read.title : 'none')));
     box.appendChild(trio([['Sell now', sell.ok ? cents(sell.bid) : sell.why === 'crossed' ? 'Crossed' : 'No bid'], ['Bid size', sell.ok && has(sd.bidSize) ? Math.floor(sd.bidSize).toLocaleString() : '–'], ['Buy now', buy.ok ? (Core.onCent(buy.ask) ? cents(buy.ask) : c1(buy.ask)) : buy.why === 'crossed' ? 'Crossed' : buy.why === 'empty' ? 'None offered' : 'No ask']]));
     var note = buy.ok && has(sd.askSize) ? ' ' + Math.floor(sd.askSize).toLocaleString() + ' offered at the ask.' : buy.ok ? ' Size at the ask not known.' : buy.why === 'empty' ? ' Nothing is offered at the ask.' : '';
     var ageEl = el('div', 'small'); box.appendChild(ageEl);
-    var tick = function () { var s = Math.max(0, Math.round((Date.now() - at) / 1000)); var old = s > 45;
+    var tick = function () { var s = at === null ? null : Math.max(0, Math.round((Date.now() - at) / 1000)); var old = s === null || s > 45;
       ageEl.className = old ? 'flag' : 'small'; ageEl.replaceChildren(); if (old) ageEl.appendChild(icon('alert'));
-      ageEl.appendChild(el('span', '', old ? 'These prices are ' + (s < 120 ? s + ' seconds' : Math.round(s / 60) + ' minutes') + ' old and could not be refreshed. Check Kalshi before acting.' : 'Quote ' + (s < 5 ? 'just now' : s + 's ago') + (sell.ok && has(sd.bidSize) && sd.bidSize < 50 ? '. Thin: only ' + Math.floor(sd.bidSize) + ' bid at this price.' : '.') + note)); };
+      ageEl.appendChild(el('span', '', s === null ? 'This page did not say when these prices were read, so their age is not known. Check Kalshi before acting.' : old ? 'These prices are ' + (s < 120 ? s + ' seconds' : Math.round(s / 60) + ' minutes') + ' old and could not be refreshed. Check Kalshi before acting.' : 'Quote ' + (s < 5 ? 'just now' : s + 's ago') + (sell.ok && has(sd.bidSize) && sd.bidSize < 50 ? '. Thin: only ' + Math.floor(sd.bidSize) + ' bid at this price.' : '.') + note)); };
     tick(); clearInterval(cur.qTimer); cur.qTimer = setInterval(function () { if (!$('dQuote') || !box.isConnected || $('detailView').hidden) { clearInterval(cur.qTimer); return; } tick(); }, 5000);
   }
   function renderGame(d) {
@@ -1388,12 +1456,18 @@
   var takerFee = Core.takerFee; // Kalshi rounds the fee up per order
   var makerFee = Core.makerFee; // smaller fee some markets charge on resting orders
   var money = function (x) { return (x < 0 ? '−$' : '$') + Math.abs(x).toFixed(2); };
-  var cs = { side: 'a', stake: 50, mode: 'take' }; try { cs.stake = Math.min(100000, Math.max(0, parseFloat(localStorage.getItem('ce-stake')) || 50)); } catch (e) {}
+  // The budget as it was last typed. Zero is a budget (no size is suggested from it): it used to come back as $50
+  // after a reload, because 0 is "nothing" to an || and the default took its place. Only a missing or unreadable value
+  // falls back to $50.
+  var cs = { side: 'a', stake: 50, mode: 'take' }; try { var st0 = parseFloat(localStorage.getItem('ce-stake')); if (isFinite(st0)) cs.stake = Math.min(100000, Math.max(0, st0)); } catch (e) {}
   // One cent above the bid, unless that would reach the ask and trade straight away. Then join the bid.
   function restPrice(p) { if (!has(p.bid)) return null; var up = Math.round((p.bid + 0.01) * 100) / 100; return !has(p.ask) || up < p.ask - 1e-9 ? up : p.bid; }
   // How old a matchup's own data is, and whether that is too old to act on.
-  var ageOfD = function (d) { var t = d && d.asOf ? Date.parse(d.asOf) : NaN; return isFinite(t) ? Math.max(0, Date.now() - t) : null; };
-  var staleD = function (d) { var a = ageOfD(d); return a !== null && a > QUOTE_MAX; };
+  // null: the page did not say when it was read, or said something unreadable. That is an unknown age, never "just now":
+  // nothing is sized, prefilled or valued from it.
+  var ageOfD = function (d) { var t = Core.stampMs(d && d.asOf); return t === null ? null : Math.max(0, Date.now() - t); };
+  var staleD = function (d) { var a = ageOfD(d); return a === null || a > QUOTE_MAX; };
+  var oldD = function (d) { var a = ageOfD(d); return a === null ? 'this page did not say when its prices were read' : 'the prices here are ' + agoMs(a) + ' old'; };
   var STAKE_MAX = 100000; // dollars: a budget box is for a bet, not a stress test
   function quote(d) {
     var p = d[cs.side]; if (!p || staleD(d)) return null; // prices the app could not refresh are not prices to size a trade on
@@ -1414,7 +1488,7 @@
     var out = $('calcOut'); if (!out) return; out.replaceChildren(); var q = quote(d);
     if (!q || !q.n) {
       var pq = d[cs.side] || {}; var bw = Core.buyable({ bid: pq.bid, ask: pq.ask, askSize: pq.askSize }).why;
-      var why = staleD(d) ? 'These prices are ' + Math.round(ageOfD(d) / 60000) + ' minutes old and could not be refreshed, so nothing is worked out from them.' : bw === 'crossed' ? 'The quote is crossed (the bid is above the ask), so there is no price to trade at.' : bw === 'empty' ? 'Nothing is offered at the ask right now, so there is no price to take.' : 'No price to trade at right now.';
+      var why = staleD(d) ? (ageOfD(d) === null ? 'This page did not say when its prices were read, so nothing is worked out from them.' : 'These prices are ' + Math.round(ageOfD(d) / 60000) + ' minutes old and could not be refreshed, so nothing is worked out from them.') : bw === 'crossed' ? 'The quote is crossed (the bid is above the ask), so there is no price to trade at.' : bw === 'empty' ? 'Nothing is offered at the ask right now, so there is no price to take.' : 'No price to trade at right now.';
       out.appendChild(el('div', 'small', q ? (!(cs.stake > 0) ? 'Enter a budget above $0.' : q.offered === 0 ? 'Nothing is offered at the ask right now.' : 'Budget is smaller than one contract with its fee.') : why)); mineOut(d, out); return; }
     var kv = el('div', 'kv2'); var row = function (k, v, cls) { add(kv, el('span', 'k', k), el('span', 'v ' + (cls || ''), v)); };
     row(cs.mode === 'take' ? 'Buy at the ask' : 'Rest an order at', q.grid ? cents(q.price) : c1(q.price)); row('Contracts', String(q.n));
@@ -1436,14 +1510,18 @@
     var mine = J.filter(function (x) { return x.event === d.event && x.status === 'open'; });
     mine.forEach(function (x) {
       var k = sideNow(x, d); if (!k) return; var v = venueOf(x); var pm = d.pm || d.polymarket || null; var nm = last(d[k].name);
-      var built = d.asOf ? Date.parse(d.asOf) : NaN; var at = isFinite(built) ? Math.min(Date.now(), built) : Date.now(); var sq;
+      // When the page was read. A time that is there and unreadable is no time (0, never current). A page with no time
+      // on it at all is valued as of now, and the line says so: this is an estimate to look at, never a record.
+      var built = Core.stampMs(d.asOf); var undated = built === null && (d.asOf === undefined || d.asOf === null); var at = built !== null ? Math.min(Date.now(), built) : undated ? Date.now() : 0; var sq;
+      if (v === 'polymarket' && x.cond && pm && pm.cond !== x.cond) { out.appendChild(el('div', 'small', 'Your ' + x.qty + ' on ' + nm + ' (' + VENUES[v] + '): the Polymarket market listed for this matchup now is not the one you bought, so there is no sell price for it here.')); return; }
       // A Polymarket holding is valued at Polymarket's bid, by Polymarket's own time (its answer can be older than the page that carries it), with no Kalshi fee.
-      if (v === 'polymarket') { var pb = pm && pm.bid ? pm.bid[k === 'a' ? 0 : 1] : null; sq = { bid: has(pb) && pb > 0 && pb < 1 ? pb : null, size: null, at: pm && has(pm.at) && isFinite(Number(pm.at)) ? Math.min(at, Number(pm.at)) : at, why: pm && pm.shut ? 'shut' : pm && pm.crossed ? 'crossed' : null }; }
+      if (v === 'polymarket') { var pb = pm && pm.bid ? pm.bid[k === 'a' ? 0 : 1] : null; sq = { bid: has(pb) && pb > 0 && pb < 1 ? pb : null, size: null, at: pm && Core.stampMs(pm.at) !== null ? Math.min(at || Date.now(), Core.stampMs(pm.at)) : at, why: pm && pm.shut ? 'shut' : pm && pm.crossed ? 'crossed' : null }; }
       else { var ok = Core.sellable({ bid: d[k].bid, ask: d[k].ask, size: d[k].bidSize }); sq = { bid: ok.ok ? ok.bid : null, size: has(d[k].bidSize) ? d[k].bidSize : null, at: at, why: ok.why }; }
       var sale = saleOf(x, sq); var bid = sale.bid; var pre = 'Your ' + x.qty + ' on ' + nm + (has(bid) ? ' at ' + cents(x.price) : '') + ' (' + VENUES[v] + '): ';
       var line = function (cls, text) { out.appendChild(el('div', cls, pre + text)); };
       if (!has(bid)) { line('small', (sale.why === 'crossed' ? 'the quote is crossed, so there is no sell price' : sale.why === 'shut' ? 'that market is closed to trading, so there is no sell price' : 'no sell price on ' + VENUES[v] + ' right now') + '.'); return; }
-      if (!sale.fresh) { line('small', 'the ' + cents(bid) + ' quote is ' + agoMs(sale.ageMs) + ' old, too old to value it.'); return; }
+      if (!sale.fresh) { line('small', sale.ageMs === null ? 'the ' + cents(bid) + ' quote has no readable time on it, so it is not used to value this.' : 'the ' + cents(bid) + ' quote is ' + agoMs(sale.ageMs) + ' old, too old to value it.'); return; }
+      if (undated) pre = 'This page did not say when its prices were read, so take this as a rough figure. ' + pre;
       if (sale.depth === 'part') { line('verdict', 'only ' + sale.can + ' ' + (sale.can === 1 ? 'is' : 'are') + ' bid for at ' + cents(bid) + '. Selling those returns ' + money(sale.net) + ' after a ' + money(sale.fee) + ' fee. The other ' + sale.left + ' would sell lower, at prices not shown here.'); return; }
       if (sale.depth === 'unknown') { line('verdict', 'the bid is ' + cents(bid) + ', but Kalshi has not said how many contracts it covers. If all ' + x.qty + ' sold there it would be about ' + money(sale.net) + ' after fees. That is an estimate, not a price for the whole position.'); return; }
       var back = sale.net; var per = v === 'kalshi' ? bid - Core.FEES.taker * Core.feeMult(x.fm) * bid * (1 - bid) : bid; var free = Math.min(x.qty, Math.ceil(x.cost / Math.max(0.01, per)));
@@ -1481,7 +1559,17 @@
   // The price this position could be sold at right now, on its own venue, with how fresh that is.
   function sellQuote(x) {
     var v = venueOf(x);
-    if (v === 'polymarket') { var q = Q.pm[x.event]; var kp = q ? sideNow(x, { a: { ticker: q.a }, b: { ticker: q.b } }) : null; var pb = q && q.bid && kp ? q.bid[kp === 'a' ? 0 : 1] : null; return { bid: has(pb) && pb > 0 ? pb : null, size: null, at: q ? q.t : 0, listed: !!q, why: null }; }
+    if (v === 'polymarket') { var q = Q.pm[x.event];
+      // The position remembers which Polymarket market it was bought on (cond). The snapshot has to be for that same
+      // market: the matchup can come to list another one (a re-listing, a different day's game under the same Kalshi
+      // event), and its 86c bid was being offered as the sale price of a holding bought at 37c somewhere else. A
+      // position saved before the market was recorded has nothing to compare and is priced as before.
+      // other: the snapshot names a market, and it is not this position's. same: it names this one, or the position
+      // has none on record. A snapshot that names no market at all (Polymarket is not listing the matchup just now)
+      // is neither: there is simply no Polymarket quote.
+      var other = !!(q && x.cond && q.cond && q.cond !== x.cond); var same = !!q && (!x.cond || q.cond === x.cond);
+      var kp = same ? sideNow(x, { a: { ticker: q.a }, b: { ticker: q.b } }) : null; var pb = same && q.bid && kp ? q.bid[kp === 'a' ? 0 : 1] : null;
+      return { bid: has(pb) && pb > 0 ? pb : null, size: null, at: q ? q.t : 0, listed: same, why: same && q.shut ? 'shut' : same && q.crossed ? 'crossed' : null, other: other, cond: q ? q.cond : null }; }
     var m = Q.by[x.event]; var k = sideNow(x, m); var sd = m && k ? m[k] : null; var ok = sd ? Core.sellable({ bid: sd.bid, ask: sd.ask, size: sd.bidSize }) : { ok: false, why: 'missing' };
     return { bid: ok.ok ? ok.bid : null, size: sd && has(sd.bidSize) ? sd.bidSize : null, at: Q.seen[x.event] || 0, listed: !!m, why: ok.why, other: !!m && !k }; // other: listed, but this is not that market
   }
@@ -1496,7 +1584,7 @@
     c.appendChild(trio([['Entry', x.qty + ' at ' + cents(x.price)], [freshBid ? 'Sell price' : 'Last sell price', cents(bid)], [sale.depth === 'none' ? 'If sold now, est.' : 'If sold now', has(pl) ? (pl >= 0 ? '+' : '') + money(pl) : '–', has(pl) ? (pl >= 0 ? 'up' : 'down') : '']]));
     // honesty about the quote: missing, old, or too thin for the whole position
     var age = sq.at ? Math.round((Date.now() - sq.at) / 1000) : null; var flags = [];
-    if (!has(bid)) flags.push(sq.other ? 'The matchup listed now is a different market from the one you hold, so its price is not shown here.' : sq.why === 'crossed' ? 'The quote is crossed (bid above ask), so it is not used.' : sq.listed ? 'No one is bidding right now, so there is no sell price.' : v === 'polymarket' ? 'Polymarket quote unavailable right now.' : 'This market is not in the current list, so there is no quote.');
+    if (!has(bid)) flags.push(sq.other ? 'The matchup listed now is a different market from the one you hold, so its price is not shown here.' : sq.why === 'shut' ? 'That market is closed to trading right now, so there is no sell price.' : sq.why === 'crossed' ? 'The quote is crossed (bid above ask), so it is not used.' : sq.listed ? 'No one is bidding right now, so there is no sell price.' : v === 'polymarket' ? 'Polymarket quote unavailable right now.' : 'This market is not in the current list, so there is no quote.');
     else if (age !== null && age > 90) flags.push('Quote is ' + (age < 3600 ? Math.round(age / 60) + ' min' : 'over an hour') + ' old. Prices could not be refreshed.');
     if (has(bid) && has(sq.size) && sq.size < x.qty) flags.push('Only ' + Math.floor(sq.size) + ' of your ' + x.qty + ' contracts are bid at ' + cents(bid) + '. The rest would sell lower.');
     else if (has(bid) && !has(sq.size)) flags.push('Size available at this price is not known for ' + VENUES[v] + '.');
@@ -1517,6 +1605,9 @@
     // the stored journal before every redraw, and at once when another tab changes it). A write the device does not
     // keep is undone and reported, not shown as done.
     var close = function (status, exit, quoteAt) {
+      // (freshJ is the page's own reader of the stored journal. It is asked for by name so this card can be built and
+      // tested without the rest of the page; where it is not there, the journal in memory is all there is.)
+      if (typeof freshJ === 'function') freshJ(); // the journal as the device has it NOW: another tab's sale must not be overwritten by this tab's older copy
       var y = null; for (var i = 0; i < J.length; i++) if (J[i].id === x.id) y = J[i];
       if (!y || y.status !== 'open') { renderJournal(true, true); say('Already closed', 'This position was closed or removed in another tab.'); return; }
       var was = { status: y.status, exit: y.exit, closed: y.closed, exitQuoteAt: y.exitQuoteAt };
@@ -1526,10 +1617,14 @@
     // Never prefilled from an old price, or one that only covers part of the position. And the button can outlive the
     // price it was drawn with (the list is not redrawn under someone typing), so the quote is judged again at the tap:
     // same market, still current, still covering the position, still the same price. If not, nothing is recorded.
-    if (freshBid && whole) btn('Mark sold at ' + cents(bid), function () {
-      var q2 = sellQuote(x); var s2 = saleOf(x, q2); var ok2 = s2.firm && has(s2.bid) && Math.abs(s2.bid - bid) < 1e-9;
+    if (freshBid && whole) { var soldB = btn('Mark sold at ' + cents(bid), function () {
+      var q2 = sellQuote(x); var s2 = saleOf(x, q2); var ok2 = s2.firm && has(s2.bid) && Math.abs(s2.bid - bid) < 1e-9 && (q2.cond || null) === (sq.cond || null); // ...and from the same Polymarket market the button was drawn for
       if (!ok2) { renderJournal(true, true); say(s2.firm ? 'The price has moved' : 'That price has gone', s2.firm ? 'It is ' + cents(s2.bid) + ' now, not ' + cents(bid) + '. Tap again to record a sale at ' + cents(s2.bid) + ', or type the price you sold at.' : 'There is no current sell price for the whole position. Type the price you sold at instead.'); return; }
-      close('sold', bid, q2.at); });
+      // Where the venue does not say how many contracts the bid covers (Polymarket), the price is known and the fill
+      // is not: nobody can tell from here that all of them sold at it. So the first tap asks, and only a second tap
+      // within six seconds records it. A position whose depth is known and covers it is recorded on the first tap.
+      if (sale.depth === 'none' && !soldB.armed) { soldB.armed = true; soldB.textContent = 'Tap again if all ' + x.qty + ' sold at ' + cents(bid); setTimeout(function () { soldB.armed = false; soldB.textContent = 'Mark sold at ' + cents(bid); }, 6000); return; }
+      close('sold', bid, q2.at); }); }
     c.appendChild(seg); seg = el('div', 'seg');
     var sp = el('input'); sp.type = 'number'; sp.inputMode = 'numeric'; sp.placeholder = 'Sold at ¢'; sp.setAttribute('aria-label', 'Price sold at, in cents'); sp.min = '1'; sp.max = '99'; sp.className = 'mini'; seg.appendChild(sp);
     btn('Mark sold', function () { var val = parseFloat(sp.value); if (!(val >= 1 && val <= 99)) { sp.focus(); return; } close('sold', val / 100); });
@@ -1537,6 +1632,7 @@
     // Deleting removes the record for good, so it takes two taps: the first arms the button for four seconds.
     var del = btn('Delete', function () {
       if (!del.armed) { del.armed = true; del.textContent = 'Tap again to delete'; setTimeout(function () { del.armed = false; del.textContent = 'Delete'; }, 4000); return; }
+      if (typeof freshJ === 'function') freshJ(); // delete from the journal as it is stored now, not from this tab's copy of it
       var before = J; J = J.filter(function (y) { return y.id !== x.id; }); if (saveJ() === false) { J = before; renderJournal(true, true); say('Not saved', STORE_FAIL); return; }
       rules.forEach(function (r) { dropRule(r.id); }); renderJournal(true, true); say('Position deleted', last(x.name) + ', ' + x.qty + ' at ' + cents(x.price) + '. Its alerts were removed too.'); });
     c.appendChild(seg); return c;
@@ -1559,16 +1655,24 @@
       if (!y || y.status !== 'open') { closeSheet(); say('That position is closed', 'It was closed or removed in another tab, so its target and stop were not changed.'); renderJournal(true, true); return; }
       x = y; freshR(); var own = posRules(x);
       var was = [x.target, x.stop]; x.target = st.target; x.stop = st.stop; if (saveJ() === false) { x.target = was[0]; x.stop = was[1]; say('Not saved', STORE_FAIL); return; }
+      var lost = []; // levels whose alert this device did not keep
       if (v === 'kalshi') {
         var m = Q.by[x.event]; var kq = sideNow(x, m); var tk = x.ticker || (m && kq && m[kq].ticker);
-        [['bid>=', st.target], ['bid<=', st.stop]].forEach(function (o) {
+        [['bid>=', st.target, 'target'], ['bid<=', st.stop, 'stop']].forEach(function (o) {
           var r = own.filter(function (y) { return y.op === o[0]; })[0];
-          if (!has(o[1])) { if (r) dropRule(r.id); return; }
-          if (r) { if (Math.abs(r.price - o[1]) > 1e-9) changeRule(r.id, function (y) { y.price = o[1]; y.created = nowS(); }); return; } // a paused alert stays paused
-          if (tk) addRuleRaw({ event: x.event, ticker: tk, side: kq || x.side, name: last(x.name), title: x.title, op: o[0], price: o[1], pos: x.id });
+          if (!has(o[1])) { if (r && dropRule(r.id) === false) lost.push(o[2]); return; }
+          if (r) { if (Math.abs(r.price - o[1]) > 1e-9 && !changeRule(r.id, function (y) { y.price = o[1]; y.created = nowS(); })) lost.push(o[2]); return; } // a paused alert stays paused
+          if (!tk || !addRuleRaw({ event: x.event, ticker: tk, side: kq || x.side, name: last(x.name), title: x.title, op: o[0], price: o[1], pos: x.id })) lost.push(o[2]);
         });
+        // The levels are saved; an alert that could not be is owed. That is written on the position, so the alert is
+        // made as soon as the device will keep it (mendAlerts) and the card says "No alert" at that level until then.
+        if (lost.length) { x.alertsOwed = true; saveJ(); } else if (x.alertsOwed) { delete x.alertsOwed; saveJ(); }
       }
-      closeSheet(); say('Saved', (has(st.target) ? 'Target ' + cents(st.target) : 'No target') + ', ' + (has(st.stop) ? 'stop ' + cents(st.stop) : 'no stop') + (v === 'kalshi' ? '. Alerts updated.' : '.')); renderJournal(true);
+      closeSheet();
+      var levels = (has(st.target) ? 'Target ' + cents(st.target) : 'No target') + ', ' + (has(st.stop) ? 'stop ' + cents(st.stop) : 'no stop');
+      if (lost.length) say('Saved, without ' + (lost.length > 1 ? 'its alerts' : 'its ' + lost[0] + ' alert'), levels + '. This device could not store the alert for the ' + lost.join(' or the ') + ', so none is set there yet. It will be set when the device has room.');
+      else say('Saved', levels + (v === 'kalshi' ? '. Alerts updated.' : '.'));
+      renderJournal(true);
     });
     add(box, go, el('div', 'small', v === 'kalshi' ? 'Saving sets a price alert at each level. Nothing is sent to Kalshi and no order is placed.' : 'Kept as a note only. Alerts watch Kalshi prices, so there is no alert for a Polymarket position.'));
     openSheetNow(); var myKey = sheetKey;
@@ -1582,9 +1686,26 @@
     var take = function (list, n) { if (n <= 0) return []; if (list.length <= n) return list; var out = []; for (var i = 0; i < n; i++) out.push(list[(heldTurn * n + i) % list.length]); return out; };
     var a = take(pm, rest.length ? 6 : 8); var b = take(rest, 8 - a.length); heldTurn++; return a.concat(b);
   };
+  // Alerts a position is owed: its target or stop was saved but the device would not keep the alert for it at the time.
+  // Each time Positions is drawn they are tried again, level by level. A level that already has an alert of this
+  // position's, armed or already reached, is left alone.
+  function mendAlerts() {
+    var ch = false;
+    J.forEach(function (x) {
+      if (!x.alertsOwed) return; if (x.status !== 'open' || venueOf(x) !== 'kalshi') { delete x.alertsOwed; ch = true; return; }
+      var mine2 = R.filter(function (r) { return r.pos === x.id; }); var ok = true;
+      [['bid>=', x.target], ['bid<=', x.stop]].forEach(function (o) {
+        if (!has(o[1]) || mine2.some(function (r) { return r.op === o[0]; })) return;
+        if (!x.ticker || !addRuleRaw({ event: x.event, ticker: x.ticker, side: x.side, name: last(x.name), title: x.title, op: o[0], price: o[1], pos: x.id })) ok = false;
+      });
+      if (ok) { delete x.alertsOwed; ch = true; }
+    });
+    if (ch) saveJ();
+  }
   function posTick() { var open = J.filter(function (x) { return x.status === 'open'; }); if (open.length) quotes(open.map(function (x) { return x.event; }), pmHeld(open)).then(function () { if (location.hash === '#positions') renderJournal(true); }); }
   function renderJournal(noFetch, force) { // force: redraw even under someone typing (after a tap that changed something)
     freshR(); freshJ(); // the alerts and the journal as the shared storage has them now, before any position looks up its own
+    mendAlerts();
     var typing = document.activeElement && document.activeElement.tagName === 'INPUT' && $('positionsView').contains(document.activeElement);
     var done = J.filter(function (x) { return x.status !== 'open'; }); var open = J.filter(function (x) { return x.status === 'open'; });
     if (!noFetch && open.length) quotes(open.map(function (x) { return x.event; }), pmHeld(open)).then(function () { if (location.hash === '#positions') renderJournal(true); });
@@ -1711,7 +1832,7 @@
       if (d.error) box.appendChild(el('div', 'small err', 'The engine hit an error on its last run: ' + d.error));
       (d.summary || []).forEach(function (s) {
         var c = el('div', 'card'); var top = el('div', 'top'); top.appendChild(el('b', '', s.label));
-        top.appendChild(el('span', 'chip' + (s.n && s.avg > 0 ? ' good' : ''), s.n ? sg(s.avg) + ' a contract' : 'No closed trades yet'));
+        top.appendChild(el('span', 'chip' + (s.n && s.avg > 0 ? ' good' : ''), s.n ? sg(s.avg) + ' a contract' + (s.gross ? ', gross' : '') : 'No closed trades yet'));
         // every kind of ending on its own: a target hit, a win held to the result, a timed sale up or down, a cancelled plan
         var o = s.out || {}; var bits = []; var say1 = function (n, one, many) { if (n) bits.push(n + ' ' + (n === 1 ? one : many)); };
         say1(o.target, 'sold at its target', 'sold at their target'); say1(o.settledWon, 'held and won', 'held and won'); say1(o.settledLost, 'held and lost', 'held and lost'); say1(o.settledOther, 'settled at a set amount', 'settled at a set amount');
@@ -1719,7 +1840,10 @@
         var left = []; if (o.missed) left.push(o.missed + ' with no sellable quote at the exit'); if (o.void) left.push(o.void + ' never priced'); if (o.flagged) left.push(o.flagged + ' opened from an input later corrected');
         // How they ended and whether they made money are two different counts. A target can be reached at a loss once
         // both fees are paid, so "sold at its target" is never read as "profitable".
-        var paid = s.lost !== undefined && s.lost !== null ? ' ' + s.won + ' made money after fees, ' + s.lost + ' lost' + (s.flat ? ', ' + s.flat + ' broke even' : '') + (o.targetLost ? ' (' + o.targetLost + ' of the targets reached did not cover the fees)' : '') + '.' : '';
+        // A wallet add is a mark, not a trade: the price an hour later against the price when it was seen, with no fee,
+        // spread or slippage taken off (s.gross). It is worded as a price move, never as money made after fees.
+        var paid = s.lost === undefined || s.lost === null ? '' : s.gross ? ' The price moved the wallet\'s way on ' + s.won + ' and against it on ' + s.lost + (s.flat ? ', unchanged on ' + s.flat : '') + '. Gross: no fee, spread or slippage is taken off.'
+          : ' ' + s.won + ' made money after fees, ' + s.lost + ' lost' + (s.flat ? ', ' + s.flat + ' broke even' : '') + (o.targetLost ? ' (' + o.targetLost + ' of the targets reached did not cover the fees)' : '') + '.';
         var line = s.n ? s.n + ' closed' + (bits.length ? ': ' + bits.join(', ') : '') + '.' + paid + (s.m15 !== null ? ' Price ' + sg(s.m15) + ' after 15 minutes' + (s.m15n ? ' (seen in time on ' + s.m15n + ')' : '') + '.' : '') + ' ' : '';
         add(c, top, el('div', 'small', line + (left.length ? 'Left out of the average: ' + left.join(', ') + '. ' : '') + (s.n && s.from ? 'Trades from ' + day(s.from) + ' to ' + day(s.to || s.from) + '. ' : '') + (s.open ? s.open + ' open now. ' : '') + s.basis)); box.appendChild(c);
       });
@@ -1735,7 +1859,7 @@
       if (rows.length) box.appendChild(el('div', 'list-head', 'Latest paper trades'));
       rows.forEach(function (r) {
         var c = el('div', 'card'); var top = el('div', 'top'); var a = el('a', 'lnk'); a.href = r.url ? r.url.replace(/^\//, '') : '#alerts'; a.appendChild(el('b', '', r.name + ' at ' + cents(r.entry)));
-        var st = r.status === 'open' ? 'Open' + (r.target ? ', sell at ' + cents(r.target) : '') : (r.status === 'target' ? 'Target hit' : r.status === 'settled' ? (r.exit === 1 ? 'Won' : 'Lost') : r.status === 'invalid' ? 'Cancelled' : r.status === 'void' ? 'Never priced' : r.status === 'missed' ? 'No quote at exit' : 'Timed out') + (r.net !== null && r.status !== 'void' && r.status !== 'missed' ? ' ' + sg(r.net) : '');
+        var st = r.status === 'open' ? 'Open' + (r.target ? ', sell at ' + cents(r.target) : '') : (r.status === 'target' ? 'Target hit' : r.status === 'settled' ? (r.exit === 1 ? 'Won' : r.exit === 0 ? 'Lost' : 'Settled at ' + cents(r.exit)) : r.status === 'invalid' ? 'Cancelled' : r.status === 'void' ? 'Never priced' : r.status === 'missed' ? 'No quote at exit' : 'Timed out') + (r.net !== null && r.status !== 'void' && r.status !== 'missed' ? ' ' + sg(r.net) : '');
         // A trade opened from an input that was later corrected (flag) is out of every total above. Here it is shown
         // for what it is: excluded, with why, and never dressed as a win.
         if (r.flag) st = 'Excluded' + (r.status !== 'open' && r.status !== 'void' ? ' (was: ' + st + ')' : '');
@@ -1848,7 +1972,7 @@
     if (!d.alerts.length) box.appendChild(el('div', 'empty', 'No big adds or sales in the last ' + Math.round(d.minutes / 60) + ' hours.'));
     d.alerts.forEach(function (a) { box.appendChild(alertCard(a)); });
     var s = $('aStatus'); s.replaceChildren();
-    add(s, document.createTextNode('Checked '), el('b', '', new Date(d.asOf).toLocaleTimeString()), document.createTextNode(', every minute while the app is open. ' + d.wallets + ' wallets' + (d.failed ? ', ' + d.failed + ' could not be read this time' : '') + (d.partial ? ', ' + d.partial + ' traded too much in the window to be read in full, so nothing is said about ' + (d.partial === 1 ? 'it' : 'them') : '') + '.'));
+    add(s, document.createTextNode('Checked '), el('b', '', new Date(d.asOf).toLocaleTimeString()), document.createTextNode(', every minute while the app is open. ' + d.wallets + ' wallets' + (d.failed ? ', ' + d.failed + ' could not be read this time' : '') + (d.partial ? ', ' + d.partial + ' traded too much in the window to be read in full, so nothing is said about ' + (d.partial === 1 ? 'it' : 'them') : '') + (d.unread ? ', ' + d.unread + ' ' + (d.unread === 1 ? 'market' : 'markets') + ' left out because what the wallet holds there could not be read whole' : '') + '.'));
   }
   function badge() { var n = Object.keys(al.fresh).length + mine; var b = $('aBadge'); b.hidden = !n || location.hash === '#alerts'; b.textContent = String(n); document.title = (n && location.hash !== '#alerts' ? '(' + n + ') ' : '') + 'Court Edge'; }
   function loadAlerts() {
@@ -1858,10 +1982,13 @@
       var keep = {}; d.alerts.forEach(function (a) { keep[a.id] = al.seen[a.id]; }); al.seen = keep; al.first = false;
       try { localStorage.setItem('ce-alerts-seen', JSON.stringify(al.seen)); } catch (e) {}
       renderAlerts(); badge(); loadGrades();
-      fresh = fresh.filter(function (x) { return !(x.maker && x.maker.is); }); // market makers stay on the page but make no noise
+      // One test of "worth a banner" and one wording, shared with the phone alert and the command line (Core.whaleNote):
+      // a market maker's fill, a hedge and a trim of the lighter side stay on the page and make no noise. The page used to
+      // leave out makers only, so a quiet hedge the phone was never told about still got a banner here.
+      fresh = fresh.filter(function (x) { return Core.whaleNote(x, usd).tell; });
       if (fresh.length) {
         var a = fresh[0];
-        say(a.sell ? a.whale + (a.kind === 'switch' ? ' switched from ' + a.outcome + ' to ' + a.to : a.kind === 'exit' ? ' sold out of ' + a.outcome : ' sold ' + usd(a.sold) + ' of ' + a.outcome) : a.whale + ' ' + (a.fresh ? 'opened ' : 'added ') + usd(a.added) + ' on ' + (a.outcome || 'one side'), a.title + ' (' + a.cat + ')' + (fresh.length > 1 ? ', and ' + (fresh.length - 1) + ' more' : '') + '. Tap to see.', '#alerts');
+        say(Core.whaleNote(a, usd).title, a.title + ' (' + a.cat + ')' + (fresh.length > 1 ? ', and ' + (fresh.length - 1) + ' more' : '') + '. Tap to see.', '#alerts');
         if (al.sound) beep(); if (navigator.vibrate) { try { navigator.vibrate(200); } catch (e) {} }
       }
     }).catch(function () { if (!al.data) $('aStatus').textContent = 'Could not check for big adds. Trying again in a minute.'; });

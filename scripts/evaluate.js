@@ -2,6 +2,9 @@
 // Offline evaluation of a probability model against the market, on data it has not seen.
 //
 //   node scripts/evaluate.js <records.json|records.jsonl> [--split 0.7] [--seed 1]
+//   node scripts/evaluate.js --games <games.json> [...]   the logger's own minute-by-minute rows for finished games
+//                                             (what /games?event=... returns, one object or a list of them): every
+//                                             minute the score model could be asked, with what it knew at that minute.
 //   node scripts/evaluate.js --example        a made-up dataset, to show the output. It says nothing about any market.
 //   node scripts/evaluate.js                  no dataset: says so and stops. There are no empirical results to print.
 //
@@ -23,7 +26,18 @@
 //             holding to the result is reported as a third, separate measure.
 //   eligible  optional, false when the rule abstained. Abstentions are counted as coverage and not scored as bets.
 // Rows exported from the logger's /signals (model, entry, status 'settled', exit 0 or 1) are read as well:
-// entry is taken as both the market figure and the ask.
+// entry is taken as both the market figure and the ask. Those rows are only the plans that were OPENED, so they can
+// describe how the plans did and cannot say whether the rule beats the market: for that, every decision the rule faced
+// is needed, taken or not (--games builds that for the score model from the logger's own history).
+//
+// What is never done here:
+//   - a time that is missing or unreadable is not a time. The record is counted as unreadable, not filed under 1970.
+//   - a record the logger flagged as opened from a wrong input is left out of every score (counted in `excluded`).
+//   - an event with records on both sides of the cut-off goes in neither half (counted in `straddling`): its early
+//     records would sit in "the past" beside later ones from the same game that are in "the future".
+//   - a paper plan's own ending (target reached, timed out, cancelled) is reported apart from the probability scores,
+//     under `plans`, with the logger's own fill assumptions named. How good a probability was and what a plan's
+//     timing returned are different questions.
 //
 // What is reported, each on its own: how good the probabilities are (Brier score, log loss, calibration), how that
 // compares with simply believing the market at the same moment, and what buying at the ask would have returned. A good
@@ -38,26 +52,58 @@ const r4 = (x) => (x === null || !Number.isFinite(x) ? null : Math.round(x * 100
 // A small seeded generator (mulberry32), so a resample is the same resample on every run.
 function rng(seed) { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
 
+const timeOf = (x) => { if (typeof x === 'number') return Number.isFinite(x) && x > 0 ? x : null; if (typeof x === 'string' && x.trim() !== '' && Number.isFinite(Number(x)) && Number(x) > 0) return Number(x); return null; };
 function normalise(rows) {
   const out = []; let skipped = 0;
   for (const r of rows) {
     if (!r || typeof r !== 'object') { skipped++; continue; }
     const fromLog = r.status !== undefined && r.entry !== undefined; // a row from the logger's /signals
     const outcome = fromLog ? (r.status === 'settled' && (r.exit === 0 || r.exit === 1) ? r.exit : null) : (r.outcome === 0 || r.outcome === 1 ? r.outcome : null);
-    const model = Number(r.model); const market = Number(fromLog ? r.entry : r.market); const t = Number(r.t); const event = r.event || r.card || null;
-    if (!Number.isFinite(t) || !event || !(model > 0 && model < 1) || !(market > 0 && market < 1)) { skipped++; continue; }
+    const model = Number(r.model); const market = Number(fromLog ? r.entry : r.market); const t = timeOf(r.t); const event = r.event || r.card || null;
+    if (t === null || !event || !(model > 0 && model < 1) || !(market > 0 && market < 1)) { skipped++; continue; }
     const ask = fromLog ? Number(r.entry) : r.ask === undefined || r.ask === null ? null : Number(r.ask);
-    out.push({ t, event: String(event), model, market, outcome, ask: ask !== null && ask > 0 && ask < 1 ? ask : null, eligible: r.eligible !== false && !r.flag });
+    const row = { t, event: String(event), model, market, outcome, ask: ask !== null && ask > 0 && ask < 1 ? ask : null, eligible: r.eligible !== false && !r.flag, flagged: !!r.flag };
+    if (fromLog) { row.status = r.status; row.net = typeof r.net === 'number' && Number.isFinite(r.net) ? r.net : null; }
+    out.push(row);
   }
   return { rows: out, skipped };
 }
 
-// Later events are the test. An event is placed whole, by its first record's time.
+// Later events are the test, strictly by time. The cut-off is the first record of the first held-out event. An event is
+// training only if ALL of its records are before the cut-off, and held out only if all are at or after it. One with
+// records on both sides is set aside (straddle): placed whole by its first record, a game that started before the cut
+// and ran past it put "future" rows into the past.
 function split(rows, share) {
-  const first = new Map(); for (const r of rows) if (!first.has(r.event) || r.t < first.get(r.event)) first.set(r.event, r.t);
-  const events = [...first].sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1)); const cut = Math.floor(events.length * share);
-  const train = new Set(events.slice(0, cut).map((e) => e[0]));
-  return { train: rows.filter((r) => train.has(r.event)), test: rows.filter((r) => !train.has(r.event)), cutAt: events[cut] ? events[cut][1] : null, events: events.length };
+  const first = new Map(); const last = new Map();
+  for (const r of rows) { if (!first.has(r.event) || r.t < first.get(r.event)) first.set(r.event, r.t); if (!last.has(r.event) || r.t > last.get(r.event)) last.set(r.event, r.t); }
+  const events = [...first].sort((a, b) => a[1] - b[1] || (a[0] < b[0] ? -1 : 1)); const cut = Math.floor(events.length * share); const cutAt = events[cut] ? events[cut][1] : null;
+  const where = new Map(); for (const [ev, t0] of events) where.set(ev, cutAt === null || last.get(ev) < cutAt ? 'train' : t0 >= cutAt ? 'test' : 'straddle');
+  const pick = (k) => rows.filter((r) => where.get(r.event) === k); const straddle = pick('straddle');
+  return { train: pick('train'), test: pick('test'), straddle, cutAt, events: events.length, straddling: new Set(straddle.map((r) => r.event)).size };
+}
+
+// The logger's own history for finished games, turned into one record per minute in play: the score model's chance
+// for one market from what was known that minute (the stored pre-game price, the score, the period and the clock),
+// beside the market's price that minute and how the game ended. This is every decision the score model could have
+// been asked to make, not only the plans that were opened. Records are not "eligible": no trading rule is applied, so
+// they feed the probability scores and no return is worked out from them.
+// games: what /games?event=... returns ({ snaps, pregame }), or a list of those.
+function fromGames(games) {
+  const out = []; const list = Array.isArray(games) ? games : [games];
+  for (const g of list) {
+    const snaps = ((g && g.snaps) || []).filter((r) => r && r.event); const pre = g && g.pregame; if (!snaps.length || !pre || !(pre.p > 0 && pre.p < 1)) continue;
+    const ref = pre.ticker || snaps[0].a_ticker || null; // the market every record of this game is about
+    const turned = (r) => (!ref || !r.a_ticker || r.a_ticker === ref ? r : r.b_ticker === ref ? Object.assign({}, r, { a_bid: r.b_bid, a_ask: r.b_ask, a_score: r.b_score, b_score: r.a_score }) : null);
+    const fin = snaps.map(turned).filter((r) => r && r.state === 'closing' && typeof r.a_score === 'number' && typeof r.b_score === 'number' && r.a_score !== r.b_score).pop();
+    const outcome = fin ? (fin.a_score > fin.b_score ? 1 : 0) : null;
+    for (const raw of snaps) {
+      const r = turned(raw); if (!r || r.state !== 'live' || typeof r.a_score !== 'number' || typeof r.b_score !== 'number') continue;
+      const model = core.winProb(r.lg, pre.p, r.a_score - r.b_score, r.period, r.clock); const q = core.buyable({ bid: r.a_bid, ask: r.a_ask }); const t = timeOf(r.src) || timeOf(r.t);
+      if (model === null || !q.ok || !(r.a_bid > 0) || r.a_ask - r.a_bid > 0.1 + 1e-9 || t === null) continue; // no estimate (an impossible clock, say), or no two-sided price to compare it with
+      out.push({ t, event: r.event, model, market: Math.round((r.a_bid + r.a_ask) * 500) / 1000, ask: r.a_ask, outcome, eligible: false });
+    }
+  }
+  return out;
 }
 
 const clip = (p) => Math.min(1 - 1e-6, Math.max(1e-6, p));
@@ -79,10 +125,18 @@ const held = (r) => (r.outcome ? 1 : 0) - r.ask - core.takerFee(r.ask, 1);
 
 function evaluate(input, opts) {
   const o = Object.assign({ split: 0.7, seed: 1 }, opts || {}); const { rows, skipped } = normalise(input);
-  const sp = split(rows, o.split); const scored = sp.test.filter((r) => r.outcome !== null); const bets = scored.filter((r) => r.eligible && r.ask !== null);
+  const sp = split(rows, o.split); const kept = sp.test.filter((r) => !r.flagged); // a record the logger marked as opened from a wrong input is in no score
+  const scored = kept.filter((r) => r.outcome !== null); const bets = scored.filter((r) => r.eligible && r.ask !== null);
   const events = new Set(scored.map((r) => r.event)).size;
   const out = { records: rows.length, unreadable: skipped, events: sp.events, trainRecords: sp.train.length, testRecords: sp.test.length, testFrom: sp.cutAt, testScored: scored.length, testEvents: events,
-    coverage: sp.test.length ? r4(sp.test.filter((r) => r.eligible).length / sp.test.length) : null, noOutcome: sp.test.length - scored.length, warnings: [] };
+    coverage: kept.length ? r4(kept.filter((r) => r.eligible).length / kept.length) : null, noOutcome: kept.length - scored.length, excluded: sp.test.length - kept.length, straddling: sp.straddling, straddlingRecords: sp.straddle.length, warnings: [] };
+  // The paper plans themselves, apart from the probability scores: how each ended and what it returned under the
+  // logger's own fill rules. Counted from held-out records that carry the logger's result (net).
+  const plans = kept.filter((r) => r.status !== undefined && r.net !== null && r.status !== 'open' && r.status !== 'void' && r.status !== 'missed');
+  if (plans.length) { const by = {}; for (const r of plans) by[r.status] = (by[r.status] || 0) + 1; const nets = plans.map((r) => r.net);
+    out.plans = { n: plans.length, events: new Set(plans.map((r) => r.event)).size, endings: by, madeMoney: nets.filter((x) => x > 0).length, lostMoney: nets.filter((x) => x < 0).length, meanNetCents: r4(nets.reduce((a, b) => a + b, 0) / nets.length),
+      interval95: interval(plans, (x) => x.reduce((a, r) => a + r.net, 0) / x.length, o.seed + 2), note: 'The logger\'s paper result per contract, after fees, on its own fill rules: ask in, a sized bid out, a target taken as a resting sale. Only plans that were opened are here, so this says how they did, not whether the rule beats the market.' }; }
+  if (sp.straddling) out.warnings.push(sp.straddling + ' ' + (sp.straddling === 1 ? 'event has' : 'events have') + ' records on both sides of the cut-off and ' + (sp.straddling === 1 ? 'is' : 'are') + ' in neither half.');
   if (!scored.length) { out.warnings.push('No held-out record has a result yet, so there is nothing to score.'); return out; }
   out.probability = { model: { brier: r4(brier(scored, 'model')), logLoss: r4(logloss(scored, 'model')) }, market: { brier: r4(brier(scored, 'market')), logLoss: r4(logloss(scored, 'market')) } };
   // Below zero: the model's probabilities were closer to what happened than the market's, on these events.
@@ -111,9 +165,16 @@ function example() {
 
 if (require.main === module) {
   const file = process.argv.slice(2).find((a) => !a.startsWith('--') && Number.isNaN(Number(a)));
+  const readAny = (f) => { const text = fs.readFileSync(f, 'utf8').trim(); return text.startsWith('[') || (text.startsWith('{') && !/\n\s*\{/.test(text)) ? JSON.parse(text) : text.split('\n').filter(Boolean).map((l) => JSON.parse(l)); };
   if (flag('example') || process.argv.indexOf('--example') === 2) {
     console.log('SYNTHETIC EXAMPLE. Made-up records from a seeded generator. These numbers describe the generator, not any market.');
     console.log(JSON.stringify(evaluate(example(), { split: arg('split', 0.7), seed: arg('seed', 1) }), null, 1));
+  } else if (flag('games') || process.argv.indexOf('--games') === 2) {
+    const files = process.argv.slice(2).filter((a) => !a.startsWith('--') && Number.isNaN(Number(a)));
+    if (!files.length) { console.log('Empirical results unavailable: --games needs at least one file of the logger\'s /games?event=... output.'); }
+    else { let games = []; try { for (const f of files) games = games.concat(readAny(f)); } catch (e) { console.error('Could not read the games: ' + (e && e.message)); process.exit(1); }
+      const recs = fromGames(games); console.log('Records built from the logger\'s own rows: ' + recs.length + ' from ' + new Set(recs.map((r) => r.event)).size + ' games. Score-model probabilities only; no trading rule is applied.');
+      console.log(JSON.stringify(evaluate(recs, { split: arg('split', 0.7), seed: arg('seed', 1) }), null, 1)); }
   } else if (!file) {
     console.log('Empirical results unavailable: no dataset was given.');
     console.log('This repository does not contain the dated, held-out observations an accuracy claim needs. Collect them (see the header of this file for the fields), then run: node scripts/evaluate.js <records.json>. For the output format: node scripts/evaluate.js --example');
@@ -123,4 +184,4 @@ if (require.main === module) {
     console.log(JSON.stringify(evaluate(rows, { split: arg('split', 0.7), seed: arg('seed', 1) }), null, 1));
   }
 }
-module.exports = { evaluate, normalise, split, example, rng };
+module.exports = { evaluate, normalise, split, example, rng, fromGames };

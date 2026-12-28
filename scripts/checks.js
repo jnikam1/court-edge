@@ -87,7 +87,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
   await check('whale alerts: a buy smaller than what the wallet holds against it is called a hedge', () => {
     const { netExposure } = require('../lib/alerts'); const O = (o) => Object.assign({ status: 'OPEN' }, o);
     // the real case: bought Gen.G in the final while holding more "Gen.G does not win Worlds" and Bilibili
-    const p = O({ condition_id: 'm', outcome: 'Gen.G', outcome_index: 1, opposite_outcome: 'Bilibili Gaming', current_size: 202635, current_price: 0.565 });
+    const p = O({ condition_id: 'm', slug: 'lol-blg-gen-2026-11-14', event_slug: 'lol-blg-gen-2026-11-14', outcome: 'Gen.G', outcome_index: 1, opposite_outcome: 'Bilibili Gaming', current_size: 202635, current_price: 0.565 }); // the match's own address, as every real position carries it: its date is what ties a "Worlds 2026" title to this final
     const book = [p, O({ condition_id: 'm', outcome: 'Bilibili Gaming', outcome_index: 0, current_size: 123653, current_price: 0.435, title: 'LoL: Bilibili Gaming vs Gen.G (BO5)' }),
       O({ condition_id: 'w1', title: 'Will Gen.G win Worlds 2026?', outcome: 'No', current_size: 330104, current_price: 0.435 }), O({ condition_id: 'w1', title: 'Will Gen.G win Worlds 2026?', outcome: 'Yes', current_size: 3288, current_price: 0.565 }),
       O({ condition_id: 'w2', title: 'Will Bilibili Gaming win Worlds 2026?', outcome: 'Yes', current_size: 11338, current_price: 0.4435 }), O({ condition_id: 'w2', title: 'Will Bilibili Gaming win Worlds 2026?', outcome: 'No', current_size: 15880, current_price: 0.5565 }),
@@ -275,7 +275,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
       await run(g('live', 0.63, 0.64, 14, 3, 540), [whale]);            // crosses 62¢
       const open = db.prepare("SELECT * FROM signals WHERE setup = 'nfl_dog_lead'").all(); assert.strictEqual(open.length, 1); assert.strictEqual(open[0].status, 'open'); assert.strictEqual(open[0].entry, 0.64); assert.strictEqual(open[0].side, 'a');
       assert.strictEqual(db.prepare("SELECT COUNT(*) n FROM signals WHERE setup = 'whale_add' AND status = 'open'").get().n, 1, 'the whale add is tracked too');
-      const note = JSON.parse(db.prepare("SELECT v FROM kv WHERE k = 'notes'").get().v).find((n) => n.kind === 'signal'); assert.ok(note && /Giants 64¢/.test(note.title), 'the phone is told about the setup');
+      const note = db.prepare('SELECT body FROM notes ORDER BY t DESC, id').all().map((r) => JSON.parse(r.body)).find((n) => n.kind === 'signal'); assert.ok(note && /Giants 64¢/.test(note.title), 'the phone is told about the setup');
       await run(g('live', 0.66, 0.67, 14, 3, 480), [Object.assign({}, whale, { cur: 0.66 })]);
       assert.strictEqual(db.prepare("SELECT COUNT(*) n FROM signals WHERE setup = 'nfl_dog_lead'").get().n, 1, 'one trade per game, not one per minute');
       await run(g('live', 0.81, 0.82, 21, 3, 300), [Object.assign({}, whale, { cur: 0.8 })]);
@@ -337,7 +337,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
       await run(nbaG(32, 40, 0.31), [add('Bilibili Gaming', 0.55, 20)]);      // an hour after the add: the whale add reaches its own
       const w1 = db.prepare("SELECT * FROM signals WHERE id = ?").get(w0.id); assert.strictEqual(w1.status, 'deadline'); assert.strictEqual(w1.exit, 0.45, 'valued on Gen.G, the side it was opened on'); assert.strictEqual(w1.net, -15);
       const r1 = db.prepare("SELECT * FROM signals WHERE setup = 'nba_recovery'").get(); assert.strictEqual(r1.status, 'deadline');
-      const notes = JSON.parse(db.prepare("SELECT v FROM kv WHERE k = 'notes'").get().v); const out = notes.find((n) => n.id === 'x-' + r1.id); assert.ok(out && /time is up/.test(out.title), 'the timed exit reaches the phone');
+      const notes = db.prepare('SELECT body FROM notes ORDER BY t DESC, id').all().map((r) => JSON.parse(r.body)); const out = notes.find((n) => n.id === 'x-' + r1.id); assert.ok(out && /time is up/.test(out.title), 'the timed exit reaches the phone');
       assert.strictEqual(JSON.parse(db.prepare("SELECT v FROM kv WHERE k = 'last'").get().v).brainError, undefined);
     } finally { global.fetch = realFetch; Date.now = realNow; }
   });
@@ -380,7 +380,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     Date.now = () => clock;
     const run = async (alerts) => { feed = { '/api/sports': { games: [], inj: [], teams: [], feeds: {} }, '/api/alerts': { alerts }, '/api/scan': { matches: [] } }; let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += 60000; };
     const A = (stake, last) => ({ id: '0xbtb|nfl-min-gb', grouped: true, whale: 'BreakTheBank', w: '0xbtb', cat: 'NFL', title: 'Vikings vs. Packers', cond: '0xc1', outcome: 'Vikings', other: 'Packers', added: stake, paid: 0.43, stake, cur: 0.43, last, lean: 'for', net: { for: stake * 2, against: 0 } });
-    const sentNotes = () => JSON.parse(db.prepare("SELECT v FROM kv WHERE k = 'notes'").get().v).filter((n) => n.kind === 'whale').length;
+    const sentNotes = () => db.prepare('SELECT body FROM notes ORDER BY t DESC, id').all().map((r) => JSON.parse(r.body)).filter((n) => n.kind === 'whale').length;
     try {
       await run([]); await run([A(112000, 100)]); assert.strictEqual(sentNotes(), 1, 'the first buy is announced');
       for (let i = 1; i <= 10; i++) await run([A(112000 + i * 2000, 100 + i)]);   // ten small top-ups, each with a newer timestamp

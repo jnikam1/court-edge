@@ -14,6 +14,8 @@ APP_URL = "https://court-edge-eight.vercel.app"
 # TENNIS = "1"  # background tennis history and the tennis paper test. Off: the logger is for games and whales.
 # EVERY = "1"   # ask the app for everything every minute. Needs a hosting plan with room for it.
 # RESEARCH_ALERTS = "all"  # send research alerts (paper-trade setups) to every phone. Off: only phones that switch them on in the app get them.
+# (Still off by default after the 324f131 follow-up: switching it on from here could lock out an address the app is
+# really opened from. Turn it on once you have listed them all.)
 # ORIGINS = "https://court-edge-eight.vercel.app"  # if set, changes (sign-up, alerts, acknowledgements) are only accepted from pages on these origins. List every address the app is opened from first.
 
 [[d1_databases]]

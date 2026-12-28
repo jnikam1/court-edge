@@ -1,6 +1,7 @@
 name: Deploy logger
 # Puts worker/ on Cloudflare. Needs two repository secrets: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID.
 # The checks run first, in a job that has no secrets. Only if they pass does the deploy job start.
+# The actions are named by commit, not by a tag that can be moved (the version each commit is, is in the comment).
 on:
   push:
     branches: [main]
@@ -16,10 +17,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - run: npm test
@@ -32,20 +33,23 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       # The database the logger is for. Set the repository variable D1_DATABASE if yours has another name.
       D1_DATABASE: ${{ vars.D1_DATABASE || 'court-edge' }}
+      # The deploy tool, at one exact version. "wrangler@4" meant whatever was newest that day: a release nobody here had
+      # tried could change what was deployed. To move to a newer one, change this line in a pull request.
+      WRANGLER: 4.177.0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
       - name: Find the D1 database by name, or stop
         working-directory: worker
         run: |
-          npx --yes wrangler@4 d1 list --json > /tmp/d1.json
+          npx --yes wrangler@$WRANGLER d1 list --json > /tmp/d1.json
           ID=$(node ../scripts/d1-id.js /tmp/d1.json "$D1_DATABASE")
           sed -i "s/__D1_ID__/$ID/; s/database_name = \"court-edge\"/database_name = \"$D1_DATABASE\"/" wrangler.toml
           grep -q "database_id = \"$ID\"" wrangler.toml
       - name: Deploy
         working-directory: worker
-        run: npx --yes wrangler@4 deploy
+        run: npx --yes wrangler@$WRANGLER deploy

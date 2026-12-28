@@ -99,37 +99,85 @@ The matchup page and the Positions tab judge a sale the same way (`saleOf`): by 
 
 | Limit | Value |
 | --- | --- |
-| Phones signed up | 500 |
-| Open price alerts per phone | 30 |
+| Phones signed up | 500 (the cap is part of the write) |
+| Open price alerts per phone | 30 (the cap is part of the write) |
 | Markets priced for alerts per run | 120 (more take turns, least recently asked first) |
 | Open paper trades managed per run | 300 (more take turns) |
+| Markets whose 5 and 15 minute samples are asked for per run | 120. With more due at once, the rest are recorded as missed, not filled in later |
+| Phones woken per run | 400, one push each, phones with an alert of their own first |
+| Alerts shown per wake-up | 6 of the phone's own, 3 shared |
 | Pushes in flight | 8 |
 | A request from the app's server | 20 seconds in all, retries included |
+| The pages of one list (games, matches, a trade tape, a wallet's activity) | 20 seconds in all |
 | Server cache | 600 keys |
 
 **Where things live.** On your device only: positions, alerts as you set them, watchlist, budget. On the logger: your push address (it is the key to your alerts there), your armed alerts and the record of ones you switched off (14 days), queued alerts (2 days), and the research history. Turning alerts off removes your address and alerts from the logger.
+
+## What the 324f131 follow-up changed (December 28, 2026)
+
+**A holding is priced by its own contract.** A Polymarket position remembers the market it was bought on (its condition id). The quote kept for a matchup says which market it is for, when it was true, when it arrived and whether it can be traded. A quote for another market prices nothing, an older quote never replaces a newer one for the same market, and a sale at a bid whose size is not known takes a second tap. Every close and delete starts from the journal as the device has it at that moment.
+
+**The total you see is the total that is saved.** The trade sheet works the contracts, fee and total out in one place (`recordOf`) for the line on the screen and for Save, on every keystroke. A budget of $0 stays $0 after a reload. Offers are whole contracts: half a contract offered is nothing offered. A matchup page with no time on it, or an unreadable one, fills in nothing. A position planned as a resting order is recorded as one: the resting price, the resting-order fee where the market charges it and none where it does not.
+
+**A control says what the server did.** Pause and Delete read the logger's answer. If it holds a newer change and still has the alert armed, the tap is sent again above that change; if that is refused too, the alert shows "Paused here, not confirmed" and the removal stays on record. A level whose alert the device could not store is never "Alerts updated": the alert is owed, and is made when the device has room.
+
+**A crossing survives a failed write.** The logger records the crossing for every alert it reached in one transaction, before any phone alert is queued, and queueing is picked up again by the next run. A shared note (wallet move, injury change, research alert) is written in the same transaction as the record that stops it being announced twice. Delivery goes phone by phone, so one phone with thirty alerts waiting does not use thirty places.
+
+**What a source did not say is not known.** A player comes off the injury report only when the report covers his team. A period and clock that cannot both be true give no estimate. A market row that says it is closed is not a game. A UFC bout is over when Kalshi or the scoreboard says so, not when a bid reaches 97¢. A trade tape is read past its cut-off, and an answer with no list of trades is not "no trades". Tennis: Kalshi's settled sets and the scoreboard have to agree before there is a live estimate, on the list, on the match page and in the logger's history, and a listing for the other tour or other first names is not the match.
+
+**Wallets.** A title future is netted with a match only when the pair is there, the prices add to one and the title is dated for the match's year. Holdings that came back cut off, or for another market, are not used. A sale whose remaining holdings could not be read says so and never says "nothing left". Each wallet is baselined by the first answer that read it whole. A wallet scan more than 15 minutes old is set aside. The phone alert, the page banner and `scripts/whale-alerts.js` use one wording and one test of what is worth a notification (`whaleNote` in `assets/core.js`).
+
+**One account of a result.** `outcome` in `assets/core.js` classifies a closed paper trade once, for the scoreboard, the phase table and the list. A draw paid at a set amount is "Settled at 50¢". A wallet add is a gross price move and is worded as one.
+
+### Policies
+
+These are choices, written down so they can be changed on purpose.
+
+| Question | What the app does |
+| --- | --- |
+| A void, missed or corrected paper trade | Never scored. Shown, with why |
+| The UFC two-favourite roll | The two highest-priced favourites opened on a card are the pair, fixed at entry. If either has no win-or-lose result (void, draw, excluded, still open) the card has no roll. A card is rolled only once it is over |
+| A market quoted in fractions of a cent | Shown as quoted. Never filled in as a whole-cent price. You can type the price you were filled at |
+| Fees | The dated schedule in `assets/core.js` (`FEES`), times the series' own multiplier, carried on each paper trade |
+| A request from an old copy of the page (no revision) | Accepted until that phone has sent one change with a revision. After that it is refused (409), because it can only be an old tab |
+| A list or page with no time on it | A matchup page with no readable time fills in and values nothing. A list with an unreadable time fires no alert. A list with no time at all is dated by when it arrived, as before |
+| Research alerts | Off unless a phone switches them on |
+| Background tennis history | Off unless `TENNIS = "1"` |
+
+### What the logger keeps about a phone
+
+Its push address (the key to its alerts there), its armed alerts and switch-off records (14 days), queued alerts (2 days), and two records under a hash of the address: what it has shown and its test notes (30 days from the last write). Signing off, or the push service retiring the address, removes all of it at once. Errors shown by the app's routes and by `/status` are the app's own wording; another system's error text is logged and not passed on.
 
 ## Releases and rollback
 
 - Pull requests and pushes to main run `.github/workflows/checks.yml`: the offline checks on Node 24, with read-only access and no secrets.
 - The logger deploy tests first, then looks the D1 database up **by name** (`court-edge`, or the repository variable `D1_DATABASE`) and stops if it is not there. It no longer falls back to the only database in the account.
 - Schema changes are a numbered, append-only list (`MIGRATIONS`). The count applied is kept in `kv` (`schema`), so a start applies only what is new. Every change is an added column or table, so the previous logger build runs on the new schema unchanged: to roll back, redeploy the previous commit. Nothing needs to be undone in the database.
-- The page and the logger can be released in either order. A new page works with an old logger (unknown fields are ignored, research alerts simply stay as they were) and an old page works with a new logger (requests without a revision are treated as the newest change).
+- The page and the logger can be released in either order. A new page works with an old logger (unknown fields are ignored, research alerts simply stay as they were). An old page works with a new logger until that phone has loaded the new page once: from then on a request without a revision is refused, and the old tab shows the change as not saved.
+- A new logger with an old build of the app clears nobody from the injury report by absence, because the old build does not say which teams the report covers. Release the app first, or together.
+- The follow-up adds five columns and one table (`notes`). The previous logger build runs on them unchanged. One thing to know about going back: shared notes moved from one stored list to the `notes` table, so a note written by the new build in the minute before a rollback is not sent by the old one.
+- The deploy tools are named exactly: the two GitHub actions by commit, wrangler by version (`WRANGLER` in the workflow). Change them in a pull request.
 - Optional, off by default: `ORIGINS` in `worker/wrangler.toml` limits changes to pages on the listed addresses. List every address you open the app from before turning it on.
 
 ## Checks
 
-`npm test` runs `scripts/checks.js`, `scripts/review-checks.js` and `scripts/audit-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
+`npm test` runs `scripts/checks.js`, `scripts/review-checks.js`, `scripts/audit-checks.js` and `scripts/followup-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
 
 ## Evidence
 
 Nothing in this repository shows that a model here beats the market. It holds fitted numbers and paper-trade summaries on small samples with no held-out test. `node scripts/evaluate.js <records.json>` is the measuring stick for when dated observations exist: it scores the model against the market's own price on later events only, with every record of an event on one side of the split, and reports probability quality, calibration and the return from buying at the ask as three separate things, with an interval resampled by event. With no file it prints "Empirical results unavailable". `--example` runs it on made-up records to show the output.
 
+Three things are kept apart in its output: how good the probabilities were, what buying at the ask and holding would have returned, and how the paper plans themselves ended (`plans`, on the logger's own fill rules). A record with no readable time is unreadable, a record the logger flagged is in no score, and an event with records on both sides of the cut-off is in neither half. `node scripts/evaluate.js --games <file>` builds one record per minute in play from the logger's own history (`/games?event=...` now returns the stored pre-game price with the rows), which is every decision the score model could be asked, not only the plans that were opened. There is still no dataset in the repository, so there are still no results.
+
 ## Not built yet (planned, none needs a paid service)
+
+- A second secret for each phone. A phone's push address is still the key to its alerts on the logger. Binding changes to a token the phone keeps would mean the page and the service worker both storing and sending it, and a phone that lost it having to sign up again; that needs testing on a real installed iPhone, which these checks cannot do. `ORIGINS` (off by default) limits changes to pages on the listed addresses in the meantime.
+- A cap on write-ups across server instances (the optional Claude write-up is limited per instance and is off without a key), and spend accounting per route.
+- The point feed's default 15-minute cache is longer than the 150 seconds a point score is used for, because a free key allows about 100 requests a day. A score older than 150 seconds is dropped, so with the default most minutes have no point score. `LIVETENNIS_TTL` shortens it on a paid key.
 
 - One snapshot of each list per minute, written once and read by the page, the logger and the alert check, in place of each asking separately.
 - Wallet activity read incrementally from a saved cursor per wallet, in place of re-reading three hours for all 43 wallets on every scan. This is the largest remaining cost on the hosting allowance.
 - Kalshi's authenticated market stream as an optional source of quotes with exchange timestamps. It needs an API key and a process that stays connected, which the free logger is not, so it stays optional.
-- Research data: record every decision the engine was asked to make, taken or not, with its inputs and the quote it saw, so `scripts/evaluate.js` has something to score. Today only opened paper trades are stored. Replay with delay, partial depth and slippage comes after that. NFL possession, down and distance, NBA late fouling and tennis serve data are separate experiments for later.
+- Research data for the setups other than the score model: record every decision each rule was asked to make, taken or not, with its inputs and the quote it saw. The score model's own minutes can be rebuilt from history now (`--games`); the trading rules on top of it, tennis and the wallet test cannot. Replay with delay, partial depth and slippage comes after that. NFL possession, down and distance, NBA late fouling and tennis serve data are separate experiments for later.
 - Retention for the history tables (price rows, wallet log, injury changes, paper trades). They are kept in full today.
 
