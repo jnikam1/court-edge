@@ -76,7 +76,7 @@ export function gameSignals(g, prev, preA, now) {
       const m0 = mid(p.bid, p.ask); const m1 = mid(s.bid, s.ask);
       if (s.ask !== null && m0 !== null && m1 !== null && dM >= 0.04 && m1 - m0 <= 0.5 * dM && s.model - s.ask >= 0.03) {
         const target = r2(Math.min(s.model, s.ask + 0.6 * (dM - Math.max(0, m1 - m0))));
-        if (target >= s.ask + 0.02) out.push(base('score_follow', k, { id: 'score_follow|' + g.event + '|' + g.sa + '-' + g.sb, target, deadline: now + 6 * 60,
+        if (target >= s.ask + 0.02) out.push(base('score_follow', k, { id: 'score_follow|' + g.event + '|' + (s.ticker || k) + '|' + (k === 'a' ? g.sa + '-' + g.sb : g.sb + '-' + g.sa), target, // this market, its own score first: the same whichever way round the game is listed deadline: now + 6 * 60,
           why: 'Score went to ' + score + '. Model moved ' + Math.round(dM * 100) + ' points for ' + s.name + ', price moved ' + Math.round((m1 - m0) * 100) + '¢. Plan: sell at ' + cents(target) + ' or after 6 minutes.' }));
       }
     }
@@ -103,7 +103,10 @@ export function flowSignals(g, now) {
   const name = k === 'a' ? g.an : g.bn; const phase = g.state === 'live' ? (nfl ? 'q' : 'r') + (g.period || 0) : 'pre';
   const base = { lg: g.lg, event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event, entry: ask, model: null, target: null, t: now, ctx: { card: g.card || null, share: r2(share), usd: Math.round(tot), phase },
     why: '$' + Math.round(Math.max(a, b) / 1000) + 'k of the $' + Math.round(tot / 1000) + 'k traded on Kalshi in the last 10 minutes was on ' + name + ' (' + Math.round(share * 100) + '%), ' + (phase === 'pre' ? 'before the start' : (nfl ? 'in quarter ' : 'in round ') + (g.period || '?')) + '. Bought at ' + cents(ask) + '.' };
-  return [Object.assign({ id: g.lg + '_flow|' + g.event + '|' + k + '|' + phase, setup: g.lg + '_flow', deadline: now + 15 * 60 }, base), Object.assign({ id: g.lg + '_flow_hold|' + g.event + '|' + k + '|' + phase, setup: g.lg + '_flow_hold', deadline: null }, base)];
+  // Once per market per phase. Keyed by the market ticker, not by 'a' or 'b': when the two sides swap places the same
+  // team must not be opened twice, and the other team's signal must not be mistaken for one already taken.
+  const mk = (k === 'a' ? g.at : g.bt) || k;
+  return [Object.assign({ id: g.lg + '_flow|' + g.event + '|' + mk + '|' + phase, setup: g.lg + '_flow', deadline: now + 15 * 60 }, base), Object.assign({ id: g.lg + '_flow_hold|' + g.event + '|' + mk + '|' + phase, setup: g.lg + '_flow_hold', deadline: null }, base)];
 }
 // Our own UFC record from those paper trades: how often favourites won at each price, and what rolling the two
 // biggest favourites of each card into each other ("a 2x parlay") actually returned.
@@ -163,8 +166,10 @@ export const SAMPLE_TOL = 90;
 //     and a timed exit with no quote in its window ends as 'missed' with no result.
 //  3. A quote from after the deadline can never count as reaching the target.
 // The exchange's own result always wins, including a zero payout and a draw's fixed amount.
-export function manage(sig, q, now) {
-  const up = {}; const done = (status, exit) => Object.assign(up, { status, exit, exit_t: now, net: exit === null ? null : netCents(sig, status, exit) });
+// opt.expiryOnly: nobody was asked about this market this run. Nothing can be sampled or sold, but time still passes:
+// a sample or exit whose window has closed is marked missed. A hold-to-result trade is never thrown out on such a run.
+export function manage(sig, q, now, opt) {
+  const up = {}; const expiryOnly = !!(opt && opt.expiryOnly); if (expiryOnly) q = null; const done = (status, exit) => Object.assign(up, { status, exit, exit_t: now, net: exit === null ? null : netCents(sig, status, exit) });
   const age = now - sig.t; const ctx = sig.ctx || {};
   // A result only counts when the exchange has confirmed it. A 97¢ bid or a vanished quote proves nothing.
   if (q && (q.result === 'yes' || q.result === 'no')) return done('settled', q.result === 'yes' ? 1 : 0);
@@ -184,7 +189,10 @@ export function manage(sig, q, now) {
     if (inLife) {
       if (num(sig.hi) === null || bid > sig.hi) up.hi = bid;
       if (num(sig.lo) === null || bid < sig.lo) up.lo = bid;
-      if (num(sig.target) !== null && bid >= sig.target - 1e-9) return done('target', sig.target);
+      // A target counts as hit only on a bid known to have contracts behind it. A feed that does not say how many
+      // (an older build of the app, a source with no depth) can move the high and low, never fill the paper sale.
+      const sized = num(q.size) !== null || sig.setup === 'whale_add';
+      if (num(sig.target) !== null && bid >= sig.target - 1e-9 && sized) return done('target', sig.target);
       if (ctx.maxBehind && num(q.behind) !== null && q.behind >= ctx.maxBehind) return done('invalid', bid);
       if (ctx.sets && num(q.sets) !== null && q.sets > ctx.sets) return done('deadline', bid);
     }
@@ -194,7 +202,7 @@ export function manage(sig, q, now) {
     addMiss('exit:' + (sell.ok ? 'late' : sell.why)); return done('missed', null);
   }
   // A hold-to-result trade with no quote and no confirmed result waits. It is thrown out only after three days without an answer.
-  if (!sig.deadline && (!q || (num(q.bid) === null && num(q.ask) === null)) && age > 3 * 86400) return done('void', null);
+  if (!expiryOnly && !sig.deadline && (!q || (num(q.bid) === null && num(q.ask) === null)) && age > 3 * 86400) return done('void', null);
   return up;
 }
 

@@ -188,7 +188,8 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     assert.strictEqual(B.gameSignals(Object.assign({}, hd, { ab: 0.57, aa: 0.58, bb: 0.42, ba: 0.43 }), null, 0.35, now).filter((x) => x.setup === 'half_dog').length, 0, 'already past 50¢');
     const sig = { setup: 'nba_recovery', t: now, entry: 0.44, target: 0.56, deadline: now + 2400, ctx: { maxBehind: 20 } };
     assert.deepStrictEqual(B.manage(sig, { bid: 0.5, ask: 0.51, behind: 8 }, now + 60), { last: 0.5, hi: 0.5, lo: 0.5 });
-    const hit = B.manage(sig, { bid: 0.57, ask: 0.58, behind: 2 }, now + 600); assert.strictEqual(hit.status, 'target'); assert.strictEqual(hit.exit, 0.56); assert.strictEqual(hit.net, 9.8); // 12¢ less 1.7¢ to get in and 0.4¢ to get out
+    const hit = B.manage(sig, { bid: 0.57, ask: 0.58, size: 250, behind: 2 }, now + 600); assert.strictEqual(hit.status, 'target');
+    assert.strictEqual(B.manage(sig, { bid: 0.57, ask: 0.58, behind: 2 }, now + 600).status, undefined, 'a bid of unknown size never fills the paper sale'); assert.strictEqual(B.manage(sig, { bid: 0.57, ask: 0.58, size: 0, behind: 2 }, now + 600).status, undefined, 'nor one with nothing behind it'); assert.strictEqual(hit.exit, 0.56); assert.strictEqual(hit.net, 9.8); // 12¢ less 1.7¢ to get in and 0.4¢ to get out
     assert.strictEqual(B.manage(sig, { bid: 0.3, ask: 0.31, behind: 21 }, now + 600).status, 'invalid'); assert.strictEqual(B.manage(sig, { bid: 0.4, ask: 0.41, behind: 9 }, now + 2400).status, 'deadline');
     // a result is only ever taken from the exchange
     assert.strictEqual(B.manage(Object.assign({}, sig, { target: null, deadline: null }), { bid: 0.98, ask: 0.99, state: 'closing' }, now + 900).status, undefined, 'a 98¢ bid is not a win');
@@ -232,10 +233,10 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
   await check('engine: the UFC money test opens only on a large one-sided ten minutes, once per fighter per phase, both ways', async () => {
     const B = await import(path.join(root, 'worker/src/brain.js')); const now = 3000000;
     const g = { lg: 'ufc', event: 'KXUFCFIGHT-26NOV14GANHOK', card: '26NOV14', state: 'upcoming', an: 'Ciryl Gane', bn: 'Josh Hokit', at: 'T-GAN', bt: 'T-HOK', ab: 0.66, aa: 0.67, bb: 0.33, ba: 0.34, f10: [42000, 9000] };
-    const s = B.flowSignals(g, now); assert.deepStrictEqual(s.map((x) => x.setup), ['ufc_flow', 'ufc_flow_hold']); assert.strictEqual(s[0].name, 'Ciryl Gane'); assert.strictEqual(s[0].entry, 0.67); assert.strictEqual(s[0].deadline, now + 900); assert.strictEqual(s[1].deadline, null); assert.strictEqual(s[0].id, 'ufc_flow|KXUFCFIGHT-26NOV14GANHOK|a|pre');
+    const s = B.flowSignals(g, now); assert.deepStrictEqual(s.map((x) => x.setup), ['ufc_flow', 'ufc_flow_hold']); assert.strictEqual(s[0].name, 'Ciryl Gane'); assert.strictEqual(s[0].entry, 0.67); assert.strictEqual(s[0].deadline, now + 900); assert.strictEqual(s[1].deadline, null); assert.strictEqual(s[0].id, 'ufc_flow|KXUFCFIGHT-26NOV14GANHOK|T-GAN|pre');
     assert.strictEqual(B.flowSignals(Object.assign({}, g, { f10: [39000, 37000] }), now).length, 0, 'an even split is not a signal'); assert.strictEqual(B.flowSignals(Object.assign({}, g, { f10: [4000, 500] }), now).length, 0, 'too little money to mean anything');
     assert.strictEqual(B.flowSignals(Object.assign({}, g, { f10: null }), now).length, 0); assert.strictEqual(B.flowSignals(Object.assign({}, g, { state: 'closing' }), now).length, 0);
-    const live = B.flowSignals(Object.assign({}, g, { state: 'live', period: 2, f10: [5000, 30000] }), now); assert.strictEqual(live[0].name, 'Josh Hokit'); assert.strictEqual(live[0].id, 'ufc_flow|KXUFCFIGHT-26NOV14GANHOK|b|r2'); assert.strictEqual(live[0].entry, 0.34);
+    const live = B.flowSignals(Object.assign({}, g, { state: 'live', period: 2, f10: [5000, 30000] }), now); assert.strictEqual(live[0].name, 'Josh Hokit'); assert.strictEqual(live[0].id, 'ufc_flow|KXUFCFIGHT-26NOV14GANHOK|T-HOK|r2'); assert.strictEqual(live[0].entry, 0.34);
     assert.strictEqual(B.flowSignals(Object.assign({}, g, { aa: 0.95, ab: 0.94 }), now).length, 0, 'nothing to learn at 95¢');
     assert.strictEqual(B.manage(Object.assign({ last: null }, s[0]), { bid: 0.7, ask: 0.71 }, now + 900).status, 'deadline'); assert.deepStrictEqual(Object.keys(B.manage(Object.assign({ last: 0.7, hi: 0.7, lo: 0.7, m5: 0.7, m15: 0.7 }, s[1]), { bid: 0.7, ask: 0.71 }, now + 5000)), [], 'the held version waits for the result');
   });
@@ -263,7 +264,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     global.fetch = async (u) => { const k = Object.keys(feed).find((x) => String(u).indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? feed[k] : {}) }; };
     Date.now = () => clock;
     const run = async (games, alerts) => { feed = { '/api/sports': { games, inj: [], teams: [], feeds: {} }, '/api/alerts': { alerts: alerts || [] }, '/api/scan': { matches: [] } }; let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += 60000; };
-    const g = (state, ab, aa, sa, sb, clockLeft) => [{ lg: 'nfl', event: 'KXNFLGAME-26NOV15NYGDAL', state, a: 'NYG', b: 'DAL', an: 'Giants', bn: 'Cowboys', at: 'KXNFLGAME-26NOV15NYGDAL-NYG', bt: 'KXNFLGAME-26NOV15NYGDAL-DAL', ab, aa, bb: Math.round((1 - aa) * 100) / 100, ba: Math.round((1 - ab) * 100) / 100, sa, sb, period: state === 'upcoming' ? null : 2, clock: clockLeft, book: null }];
+    const g = (state, ab, aa, sa, sb, clockLeft) => [{ lg: 'nfl', event: 'KXNFLGAME-26NOV15NYGDAL', state, a: 'NYG', b: 'DAL', an: 'Giants', bn: 'Cowboys', at: 'KXNFLGAME-26NOV15NYGDAL-NYG', bt: 'KXNFLGAME-26NOV15NYGDAL-DAL', ab, aa, az: 400, bz: 400, bb: Math.round((1 - aa) * 100) / 100, ba: Math.round((1 - ab) * 100) / 100, sa, sb, period: state === 'upcoming' ? null : 2, clock: clockLeft, book: null }];
     const whale = { id: 'w|c|0', whale: 'bigfish', cat: 'NFL', title: 'Giants vs. Cowboys', outcome: 'Giants', added: 60000, paid: 0.6, stake: 60000, cur: 0.62, last: 5 };
     try {
       await run(g('upcoming', 0.45, 0.46, null, null, null));           // Giants 45.5¢ before kick-off: the underdog in a close game

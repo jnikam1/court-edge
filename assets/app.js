@@ -58,8 +58,15 @@
     var ga = flip ? x.games[1] : x.games[0], gb = flip ? x.games[0] : x.games[1];
     // only trust the feed when its game score matches the one on screen
     var ok = true; if (sets && sets.length) { var n = sets.length - 1; ok = ga.length === sets.length && ga[n] === sets[n][0] && gb[n] === sets[n][1]; }
-    return { ok: ok, points: ok && x.points && x.points.length === 2 ? (flip ? [x.points[1], x.points[0]] : x.points) : null, server: ok && x.server ? ((x.server === 1) !== flip ? 'a' : 'b') : null };
+    // ...and only while it is fresh. The feed stamps each score; when it does not, the time the feed was fetched stands in.
+    // A point score older than POINT_MAX seconds is not a score to act on: neither it nor the server it names is used.
+    var stamp = function (v) { if (typeof v === 'number') return v > 1e12 ? v / 1000 : v; var n = Number(v); if (v !== null && v !== undefined && v !== '' && isFinite(n)) return n > 1e12 ? n / 1000 : n; var p = Date.parse(v); return isFinite(p) ? p / 1000 : null; };
+    var fetched = stamp(F.asOf); var own = stamp(x.t); var at = own !== null && fetched !== null ? Math.min(own, fetched) : own !== null ? own : fetched;
+    var age = at === null ? null : Date.now() / 1000 - at; var fresh = age !== null && age <= POINT_MAX && age > -60;
+    return { ok: ok, fresh: fresh, at: at === null ? null : Math.floor(at), age: age === null ? null : Math.round(age),
+      points: ok && fresh && x.points && x.points.length === 2 ? (flip ? [x.points[1], x.points[0]] : x.points) : null, server: ok && fresh && x.server ? ((x.server === 1) !== flip ? 'a' : 'b') : null };
   }
+  var POINT_MAX = 150; // seconds
   function loadFeed() {
     get('/api/feed').then(function (f) {
       feed.data = f; if (f.off) return;
@@ -126,12 +133,27 @@
     R.unshift(r); R = R.slice(0, 60); keep('ce-rules', R); sendRule(r); return r;
   }
   function addRule(m, side, op, price, pos) { return addRuleRaw({ event: m.event, ticker: m[side].ticker, side: side, name: last(m[side].name), title: titleOf(m), op: op, price: price, pos: pos || null }); }
-  // The alerts a tracked position owns: its target and its stop. Alerts you set yourself on the same team are not its
-  // to change or delete. Positions saved before alerts were tagged are matched on market, direction and exact level.
-  function posRules(x) {
-    return R.filter(function (r) { if (r.fired) return false; if (r.pos) return r.pos === x.id;
-      return r.event === x.event && (r.ticker && x.ticker ? r.ticker === x.ticker : r.side === x.side) && ((r.op === 'bid>=' && has(x.target) && Math.abs(r.price - x.target) < 1e-9) || (r.op === 'bid<=' && has(x.stop) && Math.abs(r.price - x.stop) < 1e-9)); });
+  // The alerts a tracked position owns: its target and its stop, and nothing else. Ownership is written on the alert
+  // (pos: the position's id) when the position creates it. An alert you set yourself has pos: null and is never a
+  // position's to change or delete, even at exactly the same price on the same team.
+  function posRules(x) { return R.filter(function (r) { return !r.fired && r.pos !== null && r.pos !== undefined && r.pos === x.id; }); }
+  // Alerts saved before ownership was written down carry no pos at all. Each is settled once: it belongs to a position
+  // only if it is on that position's market, at exactly its target or stop, and was created in the same few seconds
+  // (which is how a position makes them). Anything else is yours.
+  function claimRules(journal) {
+    var ch = false;
+    R.forEach(function (r) {
+      if (r.pos !== undefined) return; var owner = null;
+      (journal || []).forEach(function (x) {
+        if (owner || x.status !== 'open' || r.event !== x.event || !(r.ticker && x.ticker ? r.ticker === x.ticker : r.side === x.side)) return;
+        var level = (r.op === 'bid>=' && x.target !== null && x.target !== undefined && Math.abs(r.price - x.target) < 1e-9) || (r.op === 'bid<=' && x.stop !== null && x.stop !== undefined && Math.abs(r.price - x.stop) < 1e-9);
+        if (level && Math.abs((r.created || 0) - (x.t || 0)) <= 10) owner = x.id;
+      });
+      r.pos = owner; ch = true;
+    });
+    if (ch) keep('ce-rules', R);
   }
+
   function dropRule(id) {
     var r = R.filter(function (x) { return x.id === id; })[0]; R = R.filter(function (x) { return x.id !== id; }); keep('ce-rules', R);
     if (r && r.remote) withSub(function (sub) { if (sub) lg('/rules/delete', { endpoint: sub.endpoint, id: id }).catch(function () {}); });
@@ -218,11 +240,11 @@
   function alertSheet(m, edit) {
     var pos = J.filter(function (x) { return x.status === 'open' && x.event === m.event; })[0];
     var st = { side: 'a', op: 'bid>=', price: 0.8 };
+    var picked = cur.event === m.event && cs.tk ? Core.sideOf(m, cs.tk) : null; // on a matchup page, the team picked there decides, whatever you hold
     if (edit) { st.side = sideNow(edit, m) || edit.side; st.op = edit.op; st.price = edit.price; }
-    else if (pos && sideNow(pos, m)) { st.side = sideNow(pos, m); st.price = pos.target || defTarget(pos.price); }
+    else if (pos && sideNow(pos, m) && (!picked || picked === sideNow(pos, m))) { st.side = sideNow(pos, m); st.price = pos.target || defTarget(pos.price); }
     else {
-      var a = has(m.a.bid) ? m.a.bid : 0, b = has(m.b.bid) ? m.b.bid : 0; var sel = cur.event === m.event && cs.tk ? Core.sideOf(m, cs.tk) : null; // on a matchup page, the team already picked there
-      var lead = sel || (a >= b ? 'a' : 'b'); var hi = lead === 'a' ? a : b;
+      var a = has(m.a.bid) ? m.a.bid : 0, b = has(m.b.bid) ? m.b.bid : 0; var lead = picked || (a >= b ? 'a' : 'b'); var hi = lead === 'a' ? a : b;
       if (hi < 0.78) { st.side = lead; st.price = 0.8; }                                   // the usual case: the side in front, at 80¢
       else if (hi < 0.94) { st.side = lead; st.price = Math.min(0.97, Math.round((hi + 0.05) * 100) / 100); } // already past 80¢: a little higher
       else { st.side = lead; st.op = 'ask<='; st.price = Math.max(0.5, Math.round((hi - 0.1) * 100) / 100); }   // nearly over: only a pullback is worth an alert
@@ -258,14 +280,15 @@
       var pickRow = function (label, opts, cur, set) { var w = el('div'); w.appendChild(el('div', 'flabel', label)); var g = el('div', 'seg'); g.setAttribute('role', 'group'); g.setAttribute('aria-label', label); opts.forEach(function (o) { var x = el('button', '', o[1]); x.type = 'button'; x.setAttribute('aria-pressed', String(cur === o[0])); x.addEventListener('click', function () { set(o[0]); fill(); draw(); }); g.appendChild(x); }); w.appendChild(g); return w; };
       if (pmOk) box.appendChild(pickRow('Venue', [['kalshi', 'Kalshi'], ['polymarket', 'Polymarket']], st.venue, function (v) { st.venue = v; }));
       box.appendChild(pickRow('Outcome', ['a', 'b'].map(function (k) { return [k, last(d[k].name) + ' to win · ' + cents(quote(k))]; }), st.side, function (v) { st.side = v; }));
-      var num = function (label, val, set, min, max, opt) { var f = el('label', 'field', label); var i = el('input'); i.type = 'number'; i.inputMode = 'numeric'; i.min = String(min); i.max = String(max); i.value = has(val) ? String(val) : ''; if (opt) i.placeholder = 'None'; i.addEventListener('input', function () { var v = parseFloat(i.value); if (opt && i.value === '') set(null); else if (v >= min && v <= max) set(v); }); f.appendChild(i); return f; };
+      var num = function (label, val, set, min, max, opt) { var f = el('label', 'field', label); var i = el('input'); i.type = 'number'; i.inputMode = 'numeric'; i.min = String(min); i.max = String(max); i.value = has(val) ? String(val) : ''; if (opt) i.placeholder = 'None'; i.addEventListener('input', function () { var v = parseFloat(i.value); if (opt && i.value === '') set(null); else if (isFinite(v) && v >= min && v <= max) set(v); else set(undefined); }); f.appendChild(i); return f; }; // undefined: the box holds something that is not a usable number
       var grid = el('div', 'fgrid');
-      add(grid, num('Entry price, ¢', Math.round(st.price * 100), function (v) { st.price = v / 100; }, 1, 99), num('Contracts', st.qty, function (v) { st.qty = Math.floor(v); }, 1, 1000000),
-        num('Target, ¢ (optional)', has(st.target) ? Math.round(st.target * 100) : null, function (v) { st.target = has(v) ? v / 100 : null; }, 2, 99, true), num('Stop, ¢ (optional)', has(st.stop) ? Math.round(st.stop * 100) : null, function (v) { st.stop = has(v) ? v / 100 : null; }, 1, 98, true));
+      add(grid, num('Entry price, ¢', Math.round(st.price * 100), function (v) { st.price = v === undefined ? undefined : v / 100; }, 1, 99), num('Contracts', st.qty, function (v) { st.qty = v === undefined ? undefined : Math.floor(v); }, 1, 1000000),
+        num('Target, ¢ (optional)', has(st.target) ? Math.round(st.target * 100) : null, function (v) { st.target = v === undefined ? undefined : has(v) ? v / 100 : null; }, 2, 99, true), num('Stop, ¢ (optional)', has(st.stop) ? Math.round(st.stop * 100) : null, function (v) { st.stop = v === undefined ? undefined : has(v) ? v / 100 : null; }, 1, 98, true));
       box.appendChild(grid);
       if (st.venue === 'kalshi') { var al2 = el('div', 'seg'); var tg = el('button', '', 'Alert me at the target and the stop'); tg.type = 'button'; tg.setAttribute('aria-pressed', String(st.alert)); tg.addEventListener('click', function () { st.alert = !st.alert; tg.setAttribute('aria-pressed', String(st.alert)); }); al2.appendChild(tg); box.appendChild(al2); }
       var go = el('button', 'go pri', 'Save position'); go.type = 'button';
       go.addEventListener('click', function () {
+        if (st.price === undefined || st.qty === undefined || st.target === undefined || st.stop === undefined || !(st.price >= 0.01 && st.price <= 0.99) || !(st.qty >= 1) || Math.floor(st.qty) !== st.qty) { say('Check the numbers', 'Entry price is 1 to 99 cents and contracts is a whole number of 1 or more. Target and stop can be left empty.'); return; }
         if (has(st.target) && st.target <= st.price) { say('Check the target', 'The target has to be above the entry price.'); return; }
         if (has(st.stop) && st.stop >= st.price) { say('Check the stop', 'The stop has to be below the entry price.'); return; }
         var fee = feeAt(st.venue, st.price, st.qty); var x = { id: Date.now(), t: nowS(), venue: st.venue, source: 'manual', event: d.event, ticker: d[st.side].ticker, title: titleOf(d), side: st.side, name: d[st.side].name, price: st.price, qty: st.qty, fee: fee, cost: st.qty * st.price + fee, target: st.target, stop: st.stop, read: d.read ? d.read.level : 'none', readTitle: d.read ? d.read.title : '', fair: d.model && d.model.live ? (st.side === 'a' ? d.model.live.a : 1 - d.model.live.a) : null, status: 'open', exit: null };
@@ -611,10 +634,10 @@
   function quoteStrip(d) {
     var box = $('dQuote'); if (!box || !d) return; box.replaceChildren(); var k = (cs.tk && Core.sideOf(d, cs.tk)) || cs.side || 'a'; var sd = d[k]; if (!sd) return;
     var sell = Core.sellable({ bid: sd.bid, ask: sd.ask, size: sd.bidSize }); var buy = Core.buyable({ bid: sd.bid, ask: sd.ask }); var at = d.asOf ? Date.parse(d.asOf) : Date.now();
-    var top = el('div', 'top'); add(top, el('b', '', last(sd.name) + ' on Kalshi'), el('span', 'chip', d.read && d.read.title ? d.read.title : 'No read'));
-    box.appendChild(top);
+    box.appendChild(el('b', '', last(sd.name) + ' on Kalshi'));
+    box.appendChild(el('div', 'small', 'Read: ' + (d.read && d.read.title ? d.read.title : 'none')));
     box.appendChild(trio([['Sell now', sell.ok ? cents(sell.bid) : sell.why === 'crossed' ? 'Crossed' : 'No bid'], ['Bid size', sell.ok && has(sd.bidSize) ? Math.floor(sd.bidSize).toLocaleString() : '–'], ['Buy now', buy.ok ? cents(buy.ask) : 'No ask']]));
-    var favA = has(d.favA) ? d.favA : (!has(d.pre) || d.pre >= 0.5); var charted = favA ? 'a' : 'b'; var note = d.chart && d.chart.length && charted !== k ? ' The chart below follows ' + last(d[charted].name) + '.' : '';
+    var note = '';
     var ageEl = el('div', 'small'); box.appendChild(ageEl);
     var tick = function () { var s = Math.max(0, Math.round((Date.now() - at) / 1000)); var old = s > 45;
       ageEl.className = old ? 'flag' : 'small'; ageEl.replaceChildren(); if (old) ageEl.appendChild(icon('alert'));
@@ -728,7 +751,8 @@
   function chart(d) {
     var box = $('dChart'); box.replaceChildren();
     var pts = d.chart || [];
-    var favA = has(d.favA) ? d.favA : (!has(d.pre) || d.pre >= 0.5); var who = favA ? d.a : d.b;
+    // The chart follows the team picked on the page (the same one the quote strip and the calculator show). Until one is picked, the favourite.
+    var kSel = cs.tk ? Core.sideOf(d, cs.tk) : null; var favA = kSel ? kSel === 'a' : has(d.favA) ? d.favA : (!has(d.pre) || d.pre >= 0.5); var who = favA ? d.a : d.b;
     var f = function (v) { return favA ? v : 1 - v; };
     var mv = function (x) { return !has(x) ? '–' : (f(x) - (favA ? 0 : 1) >= 0 ? '+' : '−') + Math.abs(Math.round(x * 100)) + '¢'; };
     var g = el('div', 'kv'); g.style.gridTemplateColumns = 'repeat(3, 1fr)';
@@ -887,7 +911,7 @@
     if (cur.kind === 'game') return;
     cur.d = d;
     var ff = d.score && d.score.live ? feedFor(d, d.score.sets) : null; var auto = ff ? ff.server : null; var ap = ff && ff.points && auto ? ff.points.join('-') : null;
-    if (auto !== (cur.auto || null) || ap !== (cur.autoPts || null)) { cur.auto = auto; cur.autoPts = ap; if (!cur.srv) { loadDetail(); } }
+    if (auto !== (cur.auto || null) || ap !== (cur.autoPts || null)) { cur.auto = auto; cur.autoPts = ap; cur.autoAt = ff && ff.fresh ? ff.at : null; if (!cur.srv) { loadDetail(); } }
     head(d); read(d); calc(d); quoteStrip(d); modelBox(d); chart(d); flow(d); stats(d);
     var hb = $('dHist'); hb.replaceChildren();
     if (d.history && d.history.length) { var ul = el('ul', 'plain'); d.history.forEach(function (t) { ul.appendChild(el('li', '', t)); }); add(hb, ul, el('div', 'small', 'From ' + d.historyN + ' settled Kalshi matches this year and tour results since 2011. These are base rates for the spot, not a prediction for this match.')); }
@@ -900,7 +924,8 @@
     var ev = cur.event; if (!ev) return;
     if (cur.kind === 'game') { loadGame(); return; }
     var sv = cur.srv || cur.auto; var seq = cur.seq = (cur.seq || 0) + 1; // a slower, older answer must not overwrite a newer one
-    get('/api/match?event=' + encodeURIComponent(ev) + (sv ? '&srv=' + sv : '') + (!cur.srv && cur.auto && cur.autoPts ? '&pts=' + encodeURIComponent(cur.autoPts) : '')).then(function (d) { if (ev === cur.event && seq === cur.seq) renderDetail(d); })
+    var fromFeed = !cur.srv && !!cur.auto; // the point feed named the server; its score goes along with the time it was true
+    get('/api/match?event=' + encodeURIComponent(ev) + (sv ? '&srv=' + sv : '') + (fromFeed ? '&auto=1' : '') + (fromFeed && cur.autoPts && cur.autoAt ? '&pts=' + encodeURIComponent(cur.autoPts) + '&pat=' + cur.autoAt : '')).then(function (d) { if (ev === cur.event && seq === cur.seq) renderDetail(d); })
       .catch(function (e) { if (ev === cur.event) $('dStatus').replaceChildren(el('span', 'err', e.message + (cur.d ? ' Showing the last data.' : ''))); });
   }
   function loadWhales() {
@@ -1081,7 +1106,7 @@
     wb.timers.push(setInterval(function () { if (!document.hidden) loadWhaleboard(); }, 60000));
   }
 
-  var DETAIL_BOXES = ['dHead', 'dRead', 'dCalc', 'dModel', 'dHist', 'dChart', 'dFlow', 'dStats', 'gdInj', 'gdFair', 'gdLines', 'gdStr', 'gdForm', 'gdWal'];
+  var DETAIL_BOXES = ['dHead', 'dQuote', 'dRead', 'dCalc', 'dModel', 'dHist', 'dChart', 'dFlow', 'dStats', 'gdInj', 'gdFair', 'gdLines', 'gdStr', 'gdForm', 'gdWal'];
   var dtab = 'overview'; try { dtab = localStorage.getItem('ce-dtab') || 'overview'; } catch (e) {}
   // Which sections show: the ones for this kind of match that belong to the chosen tab.
   function detailKind(game) {
@@ -1138,14 +1163,21 @@
   // ---------- cost to act, and your own journal ----------
   var J = []; try { J = JSON.parse(localStorage.getItem('ce-journal') || '[]') || []; } catch (e) { J = []; }
   var saveJ = function () { try { localStorage.setItem('ce-journal', JSON.stringify(J)); } catch (e) {} };
+  claimRules(J); // settle, once, who owns the alerts saved before ownership was recorded
   var takerFee = Core.takerFee; // Kalshi rounds the fee up per order
   var makerFee = Core.makerFee; // smaller fee some markets charge on resting orders
   var money = function (x) { return (x < 0 ? '−$' : '$') + Math.abs(x).toFixed(2); };
-  var cs = { side: 'a', stake: 50, mode: 'take' }; try { cs.stake = parseFloat(localStorage.getItem('ce-stake')) || 50; } catch (e) {}
+  var cs = { side: 'a', stake: 50, mode: 'take' }; try { cs.stake = Math.min(100000, Math.max(0, parseFloat(localStorage.getItem('ce-stake')) || 50)); } catch (e) {}
   // One cent above the bid, unless that would reach the ask and trade straight away. Then join the bid.
   function restPrice(p) { if (!has(p.bid)) return null; var up = Math.round((p.bid + 0.01) * 100) / 100; return !has(p.ask) || up < p.ask - 1e-9 ? up : p.bid; }
+  // How old a matchup's own data is, and whether that is too old to act on.
+  var ageOfD = function (d) { var t = d && d.asOf ? Date.parse(d.asOf) : NaN; return isFinite(t) ? Math.max(0, Date.now() - t) : null; };
+  var staleD = function (d) { var a = ageOfD(d); return a !== null && a > QUOTE_MAX; };
+  var STAKE_MAX = 100000; // dollars: a budget box is for a bet, not a stress test
   function quote(d) {
-    var p = d[cs.side]; var price = cs.mode === 'take' ? p.ask : restPrice(p);
+    var p = d[cs.side]; if (!p || staleD(d)) return null; // prices the app could not refresh are not prices to size a trade on
+    var book = Core.buyable({ bid: p.bid, ask: p.ask }); if (!book.ok && (cs.mode === 'take' || book.why === 'crossed')) return null; // no ask, or a bid above the ask: not a book to trade against
+    var price = cs.mode === 'take' ? book.ask : restPrice(p);
     if (!has(price) || price <= 0 || price >= 1) return null;
     // The budget covers the fee too: the most contracts whose price plus fee fits inside it.
     var feeFn = cs.mode === 'take' ? takerFee : d.makerFee ? makerFee : null; var n = Core.contractsFor(cs.stake, price, feeFn); var fee = feeFn ? feeFn(price, n) : 0; var cost = n * price + fee;
@@ -1154,7 +1186,9 @@
   }
   function calcOut(d) {
     var out = $('calcOut'); if (!out) return; out.replaceChildren(); var q = quote(d);
-    if (!q || !q.n) { out.appendChild(el('div', 'small', q ? 'Stake is smaller than one contract.' : 'No price to trade at right now.')); return; }
+    if (!q || !q.n) {
+      var pq = d[cs.side] || {}; var why = staleD(d) ? 'These prices are ' + Math.round(ageOfD(d) / 60000) + ' minutes old and could not be refreshed, so nothing is worked out from them.' : Core.buyable({ bid: pq.bid, ask: pq.ask }).why === 'crossed' ? 'The quote is crossed (the bid is above the ask), so there is no price to trade at.' : 'No price to trade at right now.';
+      out.appendChild(el('div', 'small', q ? 'Budget is smaller than one contract with its fee.' : why)); mineOut(d, out); return; }
     var kv = el('div', 'kv2'); var row = function (k, v, cls) { add(kv, el('span', 'k', k), el('span', 'v ' + (cls || ''), v)); };
     row(cs.mode === 'take' ? 'Buy at the ask' : 'Rest an order at', cents(q.price)); row('Contracts', String(q.n));
     row('Fee', cs.mode === 'take' ? money(q.fee) : d.makerFee ? money(q.fee) + ' if it fills' : 'usually $0 if it rests'); row('Total cost, fee included', money(q.cost) + ' of your ' + money(cs.stake));
@@ -1162,14 +1196,24 @@
     out.appendChild(kv);
     if (has(q.fair)) out.appendChild(el('div', 'small', 'Model has ' + last(d[cs.side].name) + ' at ' + (q.fair * 100).toFixed(0) + '%, against the ' + (q.be * 100).toFixed(1) + '% you need. ' + (q.fair > q.be + 0.02 ? 'Above break-even on the model, which has not been proven against this market.' : 'Not above break-even.')));
     if (cs.mode === 'rest') out.appendChild(el('div', 'small', 'A resting order only fills if someone sells to you, often right after the score moves against you.' + (d.makerFee ? ' This market charges a small fee on resting orders too, about a quarter of the normal one. It is included above.' : ' Check the fee schedule for this market before relying on zero fees.')));
+    mineOut(d, out);
+  }
+  // Your open positions on this matchup: what selling brings in right now, on the position's own venue, for the number
+  // of contracts that are actually bid for. Three contracts bid is a sale of three, not of a hundred.
+  function mineOut(d, out) {
     var mine = J.filter(function (x) { return x.event === d.event && x.status === 'open'; });
     mine.forEach(function (x) {
-      var k = sideNow(x, d); if (!k) return; var v = venueOf(x); var pm = d.pm || d.polymarket || null;
+      var k = sideNow(x, d); if (!k) return; var v = venueOf(x); var pm = d.pm || d.polymarket || null; var nm = last(d[k].name);
+      if (staleD(d)) { out.appendChild(el('div', 'small', 'Your ' + x.qty + ' on ' + nm + ' (' + VENUES[v] + '): the prices here are too old to value it.')); return; }
       // A Polymarket holding is valued at Polymarket's bid with no Kalshi fee. If that bid is not known it gets no number at all.
-      var sq = v === 'polymarket' ? { ok: !!(pm && pm.bid && has(pm.bid[k === 'a' ? 0 : 1]) && pm.bid[k === 'a' ? 0 : 1] > 0), bid: pm && pm.bid ? pm.bid[k === 'a' ? 0 : 1] : null } : Core.sellable({ bid: d[k].bid, ask: d[k].ask, size: d[k].bidSize });
-      if (!sq.ok) { out.appendChild(el('div', 'small', 'Your ' + x.qty + ' on ' + last(d[k].name) + ' (' + VENUES[v] + '): no sell price on ' + VENUES[v] + ' right now.')); return; }
-      var bid = sq.bid; var f2 = feeAt(v, bid, x.qty); var back = x.qty * bid - f2; var per = v === 'kalshi' ? bid - 0.07 * bid * (1 - bid) : bid; var free = Math.min(x.qty, Math.ceil(x.cost / Math.max(0.01, per)));
-      out.appendChild(el('div', 'verdict', 'Your ' + x.qty + ' on ' + last(d[k].name) + ' at ' + cents(x.price) + ' (' + VENUES[v] + '): selling now at ' + cents(bid) + ' returns ' + money(back) + (v === 'kalshi' ? ' after a ' + money(f2) + ' fee' : ', Polymarket fees not included') + ', ' + (back - x.cost >= 0 ? 'up ' : 'down ') + money(Math.abs(back - x.cost)) + '.' + (bid > x.price && free < x.qty ? ' Sell ' + free + ' to get your stake back and let ' + (x.qty - free) + ' ride.' : '')));
+      var pb = pm && pm.bid ? pm.bid[k === 'a' ? 0 : 1] : null;
+      var sq = v === 'polymarket' ? { ok: has(pb) && pb > 0 && pb < 1, bid: pb, size: null } : Core.sellable({ bid: d[k].bid, ask: d[k].ask, size: d[k].bidSize });
+      if (!sq.ok) { out.appendChild(el('div', 'small', 'Your ' + x.qty + ' on ' + nm + ' (' + VENUES[v] + '): ' + (sq.why === 'crossed' ? 'the quote is crossed, so there is no sell price' : 'no sell price on ' + VENUES[v] + ' right now') + '.')); return; }
+      var bid = sq.bid; var size = v === 'kalshi' && has(d[k].bidSize) ? d[k].bidSize : null; var ex = Core.sellNow(x.qty, bid, size);
+      if (ex.left > 0) { // only part of it can be sold at this price
+        var fp = feeAt(v, bid, ex.can); out.appendChild(el('div', 'verdict', 'Your ' + x.qty + ' on ' + nm + ' at ' + cents(x.price) + ' (' + VENUES[v] + '): only ' + ex.can + ' ' + (ex.can === 1 ? 'is' : 'are') + ' bid for at ' + cents(bid) + '. Selling those returns ' + money(ex.gross - fp) + (v === 'kalshi' ? ' after a ' + money(fp) + ' fee' : '') + '. The other ' + ex.left + ' would sell lower, at prices not shown here.')); return; }
+      var f2 = feeAt(v, bid, x.qty); var back = x.qty * bid - f2; var per = v === 'kalshi' ? bid - 0.07 * bid * (1 - bid) : bid; var free = Math.min(x.qty, Math.ceil(x.cost / Math.max(0.01, per)));
+      out.appendChild(el('div', 'verdict', 'Your ' + x.qty + ' on ' + nm + ' at ' + cents(x.price) + ' (' + VENUES[v] + '): selling now at ' + cents(bid) + ' returns ' + money(back) + (v === 'kalshi' ? ' after a ' + money(f2) + ' fee' : ', Polymarket fees not included' + (size === null ? ', size at this price not known' : '')) + ', ' + (back - x.cost >= 0 ? 'up ' : 'down ') + money(Math.abs(back - x.cost)) + '.' + (bid > x.price && free < x.qty ? ' Sell ' + free + ' to get your stake back and let ' + (x.qty - free) + ' ride.' : '')));
     });
   }
   function calc(d) {
@@ -1181,7 +1225,8 @@
       cs.tk = d[cs.side].ticker || null;
       var sides = el('div', 'seg'); sides.id = 'calcSide'; var modes = el('div', 'seg'); modes.id = 'calcMode';
       var f1 = el('label', 'field', 'Budget in dollars, fees included'); var inp = el('input'); inp.type = 'number'; inp.inputMode = 'decimal'; inp.min = '1'; inp.step = '1'; inp.value = String(cs.stake); f1.appendChild(inp);
-      inp.addEventListener('input', function () { cs.stake = Math.max(0, parseFloat(inp.value) || 0); try { localStorage.setItem('ce-stake', String(cs.stake)); } catch (e) {} if (cur.d) calcOut(cur.d); });
+      inp.max = String(STAKE_MAX);
+      inp.addEventListener('input', function () { var v = parseFloat(inp.value); cs.stake = isFinite(v) ? Math.min(STAKE_MAX, Math.max(0, v)) : 0; try { localStorage.setItem('ce-stake', String(cs.stake)); } catch (e) {} if (cur.d) calcOut(cur.d); });
       var out = el('div'); out.id = 'calcOut'; out.style.display = 'flex'; out.style.flexDirection = 'column'; out.style.gap = '8px';
       var logB = el('button', 'go', 'Track this position'); logB.type = 'button';
       logB.addEventListener('click', function () {
@@ -1194,7 +1239,7 @@
     // The two sides can arrive the other way round on the next refresh. The pick follows the team, wherever it now sits.
     var kNow = cs.tk ? Core.sideOf(d, cs.tk) : null; if (kNow) cs.side = kNow; else cs.tk = d[cs.side].ticker || null;
     var sd = $('calcSide'); sd.replaceChildren();
-    ['a', 'b'].forEach(function (k) { var b = el('button', '', last(d[k].name) + ' ' + cents(d[k].ask)); b.type = 'button'; b.setAttribute('aria-pressed', String(cs.side === k)); b.addEventListener('click', function () { cs.side = k; cs.tk = cur.d && cur.d[k] ? cur.d[k].ticker || null : null; calc(cur.d); quoteStrip(cur.d); }); sd.appendChild(b); });
+    ['a', 'b'].forEach(function (k) { var b = el('button', '', last(d[k].name) + ' ' + cents(d[k].ask)); b.type = 'button'; b.setAttribute('aria-pressed', String(cs.side === k)); b.addEventListener('click', function () { cs.side = k; cs.tk = cur.d && cur.d[k] ? cur.d[k].ticker || null : null; calc(cur.d); quoteStrip(cur.d); chart(cur.d); }); sd.appendChild(b); });
     var md = $('calcMode'); md.replaceChildren();
     [['take', 'Take the price now'], ['rest', 'Rest an order below the ask']].forEach(function (o) { var b = el('button', '', o[1]); b.type = 'button'; b.setAttribute('aria-pressed', String(cs.mode === o[0])); b.addEventListener('click', function () { cs.mode = o[0]; calc(cur.d); }); md.appendChild(b); });
     calcOut(d);
@@ -1210,12 +1255,13 @@
   }
   function posCard(x) {
     var v = venueOf(x); var m = Q.by[x.event]; var sq = sellQuote(x); var bid = sq.bid; var tgt = has(x.target) ? x.target : null; var stp = has(x.stop) ? x.stop : null;
-    var pl = has(bid) ? x.qty * bid - feeAt(v, bid, x.qty) - x.cost : null;
+    var ageMs = sq.at ? Date.now() - sq.at : null; var freshBid = has(bid) && ageMs !== null && ageMs <= QUOTE_MAX; var whole = has(bid) && (!has(sq.size) || sq.size >= x.qty);
+    var pl = freshBid && whole ? x.qty * bid - feeAt(v, bid, x.qty) - x.cost : null; // "if sold now" only when all of it could be, at a price that is current
     var rules = posRules(x); var ruleFor = function (op) { return rules.filter(function (r) { return r.op === op; })[0]; }; // only this position's own target and stop alerts
     var c = el('div', 'card pos'); var top = el('div', 'top'); var a = el('a', 'lnk'); a.href = '#m=' + encodeURIComponent(x.event); a.appendChild(el('b', '', x.name + ' to win'));
     add(top, a, el('span', 'chip' + (m && m.state !== 'upcoming' ? ' live' : ''), !m ? 'Not listed now' : m.state === 'upcoming' ? 'Not started' : m.state === 'closing' ? 'Settling' : 'In play'));
     add(c, top, el('div', 'small', VENUES[v] + ' · Entered by hand · ' + x.title + ' · ' + day(x.t) + ' ' + clock(x.t)));
-    c.appendChild(trio([['Entry', x.qty + ' at ' + cents(x.price)], ['Sell price', cents(bid)], ['If sold now', has(pl) ? (pl >= 0 ? '+' : '') + money(pl) : '–', has(pl) ? (pl >= 0 ? 'up' : 'down') : '']]));
+    c.appendChild(trio([['Entry', x.qty + ' at ' + cents(x.price)], [freshBid ? 'Sell price' : 'Last sell price', cents(bid)], ['If sold now', has(pl) ? (pl >= 0 ? '+' : '') + money(pl) : '–', has(pl) ? (pl >= 0 ? 'up' : 'down') : '']]));
     // honesty about the quote: missing, old, or too thin for the whole position
     var age = sq.at ? Math.round((Date.now() - sq.at) / 1000) : null; var flags = [];
     if (!has(bid)) flags.push(sq.other ? 'The matchup listed now is a different market from the one you hold, so its price is not shown here.' : sq.why === 'crossed' ? 'The quote is crossed (bid above ask), so it is not used.' : sq.listed ? 'No one is bidding right now, so there is no sell price.' : v === 'polymarket' ? 'Polymarket quote unavailable right now.' : 'This market is not in the current list, so there is no quote.');
@@ -1225,10 +1271,10 @@
     flags.forEach(function (f) { var w = el('div', 'flag'); add(w, icon('alert'), el('span', '', f)); c.appendChild(w); });
     // hold or sell: the live model's estimate against what selling pays right now
     var dt = Q.dt[x.event]; var kd = dt ? sideNow(x, { a: { ticker: dt.a }, b: { ticker: dt.b } }) : null; var mf = dt && kd && has(dt.model) && Date.now() - dt.t < 180000 ? (kd === 'a' ? dt.model : 1 - dt.model) : null;
-    if (has(mf) && has(bid) && !(age !== null && age > 90)) c.appendChild(el('div', 'small', 'Model estimate: ' + pct0(mf) + ' to win, so holding is worth about ' + cents(mf) + ' a contract. Selling now pays ' + cents(bid) + '. ' + (bid - mf >= 0.03 ? 'By the model, selling now is the better side.' : mf - bid >= 0.03 ? 'By the model, holding is the better side.' : 'By the model it is about even.')));
+    if (has(mf) && freshBid) c.appendChild(el('div', 'small', 'Model estimate: ' + pct0(mf) + ' to win, so holding is worth about ' + cents(mf) + ' a contract. Selling now pays ' + cents(bid) + '. ' + (bid - mf >= 0.03 ? 'By the model, selling now is the better side.' : mf - bid >= 0.03 ? 'By the model, holding is the better side.' : 'By the model it is about even.')));
     if (has(tgt) || has(stp)) {
       var kv = el('div', 'kv');
-      var line = function (label, price, op) { var at = x.qty * price - feeAt(v, price, x.qty) - x.cost; var hit = has(bid) && (op === 'bid>=' ? bid >= price - 1e-9 : bid <= price + 1e-9); var r = ruleFor(op);
+      var line = function (label, price, op) { var at = x.qty * price - feeAt(v, price, x.qty) - x.cost; var hit = freshBid && (op === 'bid>=' ? bid >= price - 1e-9 : bid <= price + 1e-9); var r = ruleFor(op);
         add(kv, el('span', 'k', label + ' ' + cents(price) + (hit ? ', reached' : has(bid) ? ', ' + Math.abs(Math.round((price - bid) * 100)) + '¢ away' : '')), el('span', 'num ' + (at >= 0 ? 'up' : 'down'), (at >= 0 ? '+' : '') + money(at)), el('span', 'small', v !== 'kalshi' ? 'No alert' : r ? (r.paused ? 'Alert paused' : 'Alert on') : 'No alert')); };
       if (has(tgt)) line('Target', tgt, 'bid>='); if (has(stp)) line('Stop', stp, 'bid<=');
       c.appendChild(kv);
@@ -1236,7 +1282,7 @@
     var seg = el('div', 'seg'); var btn = function (label, fn, on) { var b = el('button', '', label); b.type = 'button'; if (on !== undefined) b.setAttribute('aria-pressed', String(on)); b.addEventListener('click', fn); seg.appendChild(b); return b; };
     btn('Edit target and stop', function () { levelSheet(x); });
     var close = function (status, exit) { x.status = status; x.exit = exit; rules.forEach(function (r) { dropRule(r.id); }); saveJ(); renderJournal(true); };
-    if (has(bid)) btn('Mark sold at ' + cents(bid), function () { close('sold', bid); });
+    if (freshBid && whole) btn('Mark sold at ' + cents(bid), function () { close('sold', bid); }); // never prefilled from an old price, or one that only covers part of the position
     c.appendChild(seg); seg = el('div', 'seg');
     var sp = el('input'); sp.type = 'number'; sp.inputMode = 'numeric'; sp.placeholder = 'Sold at ¢'; sp.setAttribute('aria-label', 'Price sold at, in cents'); sp.min = '1'; sp.max = '99'; sp.className = 'mini'; seg.appendChild(sp);
     btn('Mark sold', function () { var val = parseFloat(sp.value); if (!(val >= 1 && val <= 99)) { sp.focus(); return; } close('sold', val / 100); });
@@ -1255,14 +1301,14 @@
       if (st.target === undefined || st.stop === undefined) { say('Check the prices', 'Use whole cents between 1 and 99, or leave a box empty.'); return; }
       if (has(st.target) && st.target <= x.price) { say('Check the target', 'The target has to be above the entry price.'); return; }
       if (has(st.stop) && st.stop >= x.price) { say('Check the stop', 'The stop has to be below the entry price.'); return; }
-      var own = posRules(x); // read before the levels change: untagged alerts are recognised by the old levels
+      var own = posRules(x);
       x.target = st.target; x.stop = st.stop; saveJ();
       if (v === 'kalshi') {
         var m = Q.by[x.event]; var kq = sideNow(x, m); var tk = x.ticker || (m && kq && m[kq].ticker);
         [['bid>=', st.target], ['bid<=', st.stop]].forEach(function (o) {
           var r = own.filter(function (y) { return y.op === o[0]; })[0];
           if (!has(o[1])) { if (r) dropRule(r.id); return; }
-          if (r) { if (Math.abs(r.price - o[1]) > 1e-9) { r.price = o[1]; r.created = nowS(); r.pos = x.id; r.remote = false; keep('ce-rules', R); if (!r.paused) sendRule(r); } else if (!r.pos) { r.pos = x.id; keep('ce-rules', R); } return; }
+          if (r) { if (Math.abs(r.price - o[1]) > 1e-9) { r.price = o[1]; r.created = nowS(); r.remote = false; keep('ce-rules', R); if (!r.paused) sendRule(r); } return; }
           if (tk) addRuleRaw({ event: x.event, ticker: tk, side: kq || x.side, name: last(x.name), title: x.title, op: o[0], price: o[1], pos: x.id });
         });
       }

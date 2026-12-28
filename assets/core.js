@@ -46,11 +46,13 @@
     return Math.round(Math.min(0.995, Math.max(0.005, p)) * 1000) / 1000;
   }
 
-  // The pre-game price, strictly: the last two-sided, uncrossed quote seen at or before the start (a minute of grace for
-  // clocks), and no more than six hours before it. A price from after the start is never used, because by then it has
-  // the score in it. samples: [{ t, bid, ask }] oldest first, for ONE market. Returns { p, t } or null.
+  // The pre-game price, strictly: the last two-sided, uncrossed quote seen at or before the start, and no more than six
+  // hours before it. There is no grace after the start: a one-minute candle that closes a minute after tip-off already
+  // has the first baskets in it, and using it turned an 80% favourite into a 40% one on the page while the logger still
+  // had 80%. samples: [{ t, bid, ask }] for ONE market, t being when the price was true (for a candle, when it closed).
+  // Returns { p, t } or null. Whoever calls this first for a game should keep the answer: it must never change.
   function pregame(samples, start, opts) {
-    var o = opts || {}; var grace = o.grace === undefined ? 60 : o.grace; var maxAge = o.maxAge === undefined ? 6 * 3600 : o.maxAge; var best = null;
+    var o = opts || {}; var grace = o.grace === undefined ? 0 : o.grace; var maxAge = o.maxAge === undefined ? 6 * 3600 : o.maxAge; var best = null;
     for (var i = 0; i < (samples || []).length; i++) {
       var s = samples[i]; if (!s || num(s.t) === null) continue;
       if (num(start) !== null && (s.t > start + grace || s.t < start - maxAge)) continue;
@@ -98,13 +100,23 @@
   function makerFee(p, n) { return Math.ceil(0.0175 * n * p * (1 - p) * 100 - 1e-9) / 100; }
   // The most contracts a budget buys once the fee is counted. $50 at 27c is 176 contracts ($49.95 all in), not the
   // 185 that $50 / 27c suggests, which would cost $52.51.
+  // The cost with the fee only ever rises with the count, so the answer is found by halving the range: about twenty
+  // fee sums for any budget, where counting down one contract at a time took six million for $1M at 1c.
   function contractsFor(stake, price, feeFn) {
-    if (!(stake > 0) || !(price > 0) || !(price < 1)) return 0;
-    var fee = feeFn || function () { return 0; }; var n = Math.floor(stake / price + 1e-9);
-    while (n > 0 && n * price + fee(price, n) > stake + 1e-9) n--;
-    return n;
+    if (!(stake > 0) || !(price > 0) || !(price < 1) || !isFinite(stake)) return 0;
+    var fee = feeFn || function () { return 0; }; var fits = function (n) { return n * price + fee(price, n) <= stake + 1e-9; };
+    var lo = 0; var hi = Math.floor(stake / price + 1e-9);
+    if (fits(hi)) return hi;
+    while (hi - lo > 1) { var mid = Math.floor((lo + hi) / 2); if (fits(mid)) lo = mid; else hi = mid; }
+    return lo;
+  }
+  // What selling n contracts into a bid really brings in: only as many as are bid for at that price.
+  // size null means the venue does not say how much is bid, and the whole amount is assumed (and should be labelled so).
+  function sellNow(n, bid, size) {
+    var can = size === null || size === undefined ? n : Math.max(0, Math.min(n, Math.floor(size)));
+    return { can: can, left: n - can, gross: Math.round(can * bid * 100) / 100 };
   }
 
   return { MODEL_VERSION: MODEL_VERSION, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
-    sideOf: sideOf, sellable: sellable, buyable: buyable, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor };
+    sideOf: sideOf, sellable: sellable, buyable: buyable, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor, sellNow: sellNow };
 });
