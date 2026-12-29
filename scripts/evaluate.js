@@ -77,7 +77,7 @@ function normalise(rows) {
     if (t === null || !event || !(model > 0 && model < 1) || !(market > 0 && market < 1)) { skipped++; continue; }
     const ask = fromLog ? Number(r.entry) : r.ask === undefined || r.ask === null ? null : Number(r.ask);
     const row = { t, event: String(event), model, market, outcome, ask: ask !== null && ask > 0 && ask < 1 ? ask : null, eligible: r.eligible !== false && !r.flag, flagged: !!r.flag };
-    if (r.corrected) row.corrected = true; if (r.pit === false) row.pit = false;
+    if (r.corrected) row.corrected = true; if (r.pit === false) row.pit = false; if (r.unresolved) row.unresolved = String(r.unresolved);
     if (fromLog) { row.status = r.status; row.net = typeof r.net === 'number' && Number.isFinite(r.net) ? r.net : null; }
     out.push(row);
   }
@@ -111,31 +111,45 @@ function fromGames(games) {
   // in one and a loss in the other. So the rows of a game are pooled, one row per logger minute, and the game is
   // resolved once. Where two exports hold the same minute and differ, the row from the later export stands (later:
   // the one whose newest row is newest). The pregame record with the latest change stands the same way.
+  // Two exports that are equally new and disagree about a minute cannot be put in order: which file was named first
+  // is not evidence. Both versions are kept (alts). If that minute is the one that decides the result and they name
+  // different winners, the game has no result here (unresolved: 'conflict'); if it is a minute in play, it gives no
+  // record. And a "final" score followed by a later row in play was not final: the game went on (unresolved:
+  // 'resumed'). A game with no settled result is in no score, and the evaluation says how many there were.
+  // (The same 69.6% forecast was scored 0.0924 or 0.4844 by the order of two files, and a closing score from before
+  // play resumed stayed the result.)
   const pool = new Map();
   for (const g of list) {
     const rows = ((g && g.snaps) || []).filter((r) => r && r.event); if (!rows.length) continue;
     const newest = Math.max(...rows.map((r) => timeOf(r.t) || 0));
     for (const r of rows) { let G = pool.get(r.event); if (!G) pool.set(r.event, G = { rows: new Map(), pregame: null, preAt: -1, clash: 0 });
       const k = String(r.t); const had = G.rows.get(k);
-      if (had && JSON.stringify(had.r) !== JSON.stringify(r)) G.clash++;
-      if (!had || newest >= had.newest) G.rows.set(k, { r, newest }); }
+      const differs = !!had && JSON.stringify(had.r) !== JSON.stringify(r) && !(had.alts || []).some((o) => JSON.stringify(o) === JSON.stringify(r));
+      if (differs) G.clash++;
+      if (!had || newest > had.newest) G.rows.set(k, { r, newest });
+      else if (differs && newest === had.newest) had.alts = (had.alts || []).concat([r]); }
     const pg = g && g.pregame; if (pg && pg.event && pool.has(pg.event)) { const G = pool.get(pg.event); const at = Math.max(timeOf(pg.fixed) || 0, newest); if (at >= G.preAt) { G.pregame = pg; G.preAt = at; } }
   }
   for (const G of pool.values()) {
-    const g = { snaps: [...G.rows.values()].map((x) => x.r), pregame: G.pregame };
+    const g = { snaps: [...G.rows.values()].map((x) => x.r), pregame: G.pregame }; const altsOf = new Map([...G.rows.values()].filter((x) => x.alts).map((x) => [x.r, x.alts]));
     const snaps = g.snaps; const pre = g.pregame || null; if (!snaps.length) continue;
     const ref = (pre && pre.ticker) || snaps[0].a_ticker || null; // the market every record of this game is about
     // A row turned to that market: its prices, its score, and the pre-game chance the model was given that minute.
     const turned = (r) => (!ref || !r.a_ticker || r.a_ticker === ref ? r : r.b_ticker === ref ? Object.assign({}, r, { a_bid: r.b_bid, a_ask: r.b_ask, a_score: r.b_score, b_score: r.a_score, pre: typeof r.pre === 'number' ? Math.round((1 - r.pre) * 1000) / 1000 : r.pre }) : null);
     // How it ended: the LATEST closing row decides, and only if it has a winner. An earlier "101-95" is not the result
     // when the row after it says 99-99: the scoreboard was still moving, and nothing is known until it stops.
-    const closing = snaps.map(turned).filter((r) => r && r.state === 'closing').sort((x, y) => (timeOf(x.t) || 0) - (timeOf(y.t) || 0)).pop() || null;
-    const outcome = closing && typeof closing.a_score === 'number' && typeof closing.b_score === 'number' && closing.a_score !== closing.b_score ? (closing.a_score > closing.b_score ? 1 : 0) : null;
+    const closingRaw = snaps.filter((r) => { const x = turned(r); return x && x.state === 'closing'; }).sort((x, y) => (timeOf(x.t) || 0) - (timeOf(y.t) || 0)).pop() || null; const closing = closingRaw ? turned(closingRaw) : null;
+    const winner = (c) => (c && typeof c.a_score === 'number' && typeof c.b_score === 'number' && c.a_score !== c.b_score ? (c.a_score > c.b_score ? 1 : 0) : null);
+    const lastLive = Math.max(-1, ...snaps.map((r) => { const x = turned(r); return x && x.state === 'live' ? timeOf(x.t) || 0 : -1; }));
+    const rivals = closingRaw && altsOf.has(closingRaw) ? altsOf.get(closingRaw).map(turned).map((c) => (c && c.state === 'closing' ? winner(c) : 'open')) : [];
+    const unresolved = !closing ? null : lastLive > (timeOf(closing.t) || 0) ? 'resumed' : rivals.some((w) => w !== winner(closing)) ? 'conflict' : null;
+    const outcome = unresolved ? null : winner(closing);
     // corrected: the logger changed this game's pre-game figure after first storing it. Every record of such a game
     // is marked, so the evaluation can report those games on their own.
     const corrected = !!(pre && pre.fixed); const seenAt = new Set();
     for (const raw of [...snaps].sort((x, y) => (timeOf(x.t) || 0) - (timeOf(y.t) || 0))) {
       const r = turned(raw); if (!r || r.state !== 'live' || typeof r.a_score !== 'number' || typeof r.b_score !== 'number') continue;
+      if (altsOf.has(raw)) continue; // two equally new exports disagree about this minute: it is nobody's observation
       // One record per observation of the source. The logger can read the same board twice (it is asked every minute
       // and the app keeps its answer for a few seconds): the second row is the same observation, not a second decision.
       const t = timeOf(r.src) || timeOf(r.t); if (t === null || seenAt.has(t)) continue; seenAt.add(t);
@@ -157,7 +171,7 @@ function fromGames(games) {
       // v: the model these numbers were worked out with. Every record of one run has the same one (they are computed
       // here, by this checkout's model, not read from the export), so a game minute is one record per run, whatever
       // number of exports it appears in.
-      rec.v = core.MODEL_VERSION; if (corrected) rec.corrected = true; if (!kept) rec.pit = false; out.push(rec);
+      rec.v = core.MODEL_VERSION; if (corrected) rec.corrected = true; if (!kept) rec.pit = false; if (unresolved) rec.unresolved = unresolved; out.push(rec);
     }
   }
   return out;
@@ -198,6 +212,12 @@ function evaluate(input, opts) {
   if (redone.length) { const rs = redone.filter((r) => r.outcome !== null);
     out.correctedGames = { events: new Set(redone.map((r) => r.event)).size, records: redone.length, scored: rs.length, model: rs.length ? { brier: r4(brier(rs, 'model')) } : null, market: rs.length ? { brier: r4(brier(rs, 'market')) } : null,
       note: 'Each record uses the pre-game figure the model had at that minute, so records from before the correction carry the figure that was later replaced. Reported apart: they measure a wrong input as much as the model.' }; }
+  // Games with no settled result (see fromGames): their records carry no outcome, so they are in no score. Said here
+  // so that a smaller sample is not mistaken for a complete one.
+  const hung = rows.filter((r) => r && r.unresolved);
+  if (hung.length) { const evs = new Set(hung.map((r) => r.event)); const why = {}; for (const r of hung) why[r.unresolved] = (why[r.unresolved] || 0) + 1;
+    out.unresolvedGames = { events: evs.size, records: hung.length, why };
+    out.warnings.push(hung.length + (hung.length === 1 ? ' record is' : ' records are') + ' from ' + evs.size + (evs.size === 1 ? ' game' : ' games') + ' with no settled result (two equally new exports name different winners, or play resumed after a closing score). They are in no score until that is resolved.'); }
   const loose = loosely.length;
   if (loose) { const ls = loosely.filter((r) => r.outcome !== null); out.notPointInTime = loose; out.notPointInTimeScore = ls.length ? { scored: ls.length, model: { brier: r4(brier(ls, 'model')) }, market: { brier: r4(brier(ls, 'market')) } } : null;
     out.warnings.push(loose + ' held-out ' + (loose === 1 ? 'record is' : 'records are') + ' from rows logged before the model\'s input was written down each minute. Their pre-game figure is the one on record now, which is not proof of what was known then, so they are in none of the main figures.'); }

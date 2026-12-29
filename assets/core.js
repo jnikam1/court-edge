@@ -250,7 +250,9 @@
     }
     var tell = !maker && a.lean !== 'against' && !a.quiet;
     if (a.grouped) return { tell: tell, sell: false, title: a.whale + ' added ' + k(a.added) + ' on ' + a.outcome + (a.lean === 'hedged' ? ' (works both sides)' : ''),
-      body: where + '. Whole position: paid ' + k(a.net.for) + ' if ' + a.outcome + ' win, ' + k(a.net.against) + ' if ' + a.other + ' win.' };
+      // "Whole position" only when the wallet's whole list of holdings was read. When that list failed or stopped
+      // early (bookPartial), this is what is known of it: its other markets on this game may be missing.
+      body: where + '. ' + (a.bookPartial ? 'Known so far (its other holdings could not all be read)' : 'Whole position') + ': paid ' + k(a.net.for) + ' if ' + a.outcome + ' win, ' + k(a.net.against) + ' if ' + a.other + ' win.' };
     return { tell: tell, sell: false, title: a.whale + (a.fresh ? ' opened ' : ' added ') + k(a.added) + ' on ' + (a.outcome || 'one side') + (a.lean === 'hedged' ? ' (partly hedged)' : a.lean === 'against' ? ' (a hedge)' : ''),
       body: where + '. Bought at ' + c(a.paid) + ', stake now ' + k(a.stake) + '.' };
   }

@@ -87,6 +87,7 @@ body:not(.on-detail) #actbar { display: none; }
 .fgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 .flag { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: var(--ink); background: var(--idle-bg); border-radius: 8px; padding: 8px 12px; }
 .flag .ic { width: 16px; height: 16px; margin-top: 1px; color: var(--muted); }
+.flag button.go { margin-top: 12px; } #pOpen > .flag { margin-bottom: 12px; padding: 12px; } /* the unreadable-journal notice and its one action */
 .kv.k4 { grid-template-columns: 1fr auto auto auto; }
 .kv .small { text-align: right; }
 .search { display: flex; align-items: center; gap: 8px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 0 12px; color: var(--muted); }

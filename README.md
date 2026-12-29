@@ -113,6 +113,53 @@ The matchup page and the Positions tab judge a sale the same way (`saleOf`): by 
 
 **Where things live.** On your device only: positions, alerts as you set them, watchlist, budget. On the logger: your push address (it is the key to your alerts there), your armed alerts and the record of ones you switched off (14 days), queued alerts (2 days), and the research history. Turning alerts off removes your address and alerts from the logger.
 
+## What the 935881e follow-up changed (December 28, 2026)
+
+**The journal has one writer.** Every change to your positions goes through one function (`updateJ` in `assets/app.js`): it reads the list as the device has it at that moment, changes it by position id, writes it back, and only then is anything shown as done or any alert made or removed. A tab never writes its own copy over what another tab saved, so Delete or Reopen on a closed row cannot remove a position saved elsewhere a moment before. If the device does not keep the write, the screen stays as it was and says "Not saved".
+
+**A journal that cannot be read is not an empty one.** Damaged text in storage is shown as an error on Positions. Nothing is written over it and no alert is removed on its account. "Set it aside and start a new list" keeps the damaged text on the device (`ce-journal-damaged`) and turns the alerts that belonged to its positions into alerts of their own, still armed.
+
+**Target and stop are merged, not overwritten.** The sheet saves only the levels changed in it and takes the others from the journal as stored at the tap. The same level changed in two tabs is a conflict: nothing is saved, the sheet shows what is stored, and you decide. Levels are whole cents; 80.4 is refused in both sheets.
+
+**The logger's copy is reconciled by what it is.** An alert reached on the page is left for the logger to push only if the logger has the same alert (same market, direction and level). If the logger still has an older version (a change to it never arrived), that version is switched off. A removed alert stays owed for as long as the logger lists it, reached or not, so a push still waiting for a deleted position is cancelled. Positions checks its alerts against the logger when it is opened and labels them: on, on in the app only, saving, not confirmed, reached, expired, market closed.
+
+**One identity and one price on every screen.** The matchup page uses the same outcome check as Positions for a Polymarket holding, and both show a bid that is not a whole cent to a tenth of a cent.
+
+**Signing off.** The logger ties a sign-off to the sign-up it was sent for, like a push expiry: a replayed sign-off cannot remove a newer sign-up on the same address. Once the browser has given the address up, no alert on the page says it will be pushed to this phone.
+
+**Shared notes.** The service worker tries its acknowledgement up to three times and treats an error page as a failure. The logger counts every unshown note of the window, not the first 40.
+
+**Injuries.** A clearance needs two different reports that both leave the player out. The app stamps each report once when it is read, and the logger compares those times, so one report handed over twice is one observation. Players are also matched by the source's own id, so another spelling of a name is the same player.
+
+**Scores have their own time.** A paper trade's stop is judged on a score read after the trade was opened, whatever the age of the quote beside it.
+
+**Tennis.** The scanner makes one in-play decision per match (`boardLive`). When the scoreboard says the match is not in play or is over, there is no live estimate and no set-break call, on the list, on the match page or in the logger. Evidence that a point has been played closes the set-break window whatever the live flag says.
+
+**Money flow.** A tape that stopped early covers nothing in the second it stopped in. A print whose yes and no prices do not add up to a dollar is unreadable. A Money row says `flow: unavailable` when a tape could not be read, which is not the same as no trades.
+
+**Wallets.** Fills are netted by market before anything is left out by sport, a fill with no slug takes its market's, and a row that does not say what kind it is makes the window unread. A holding with shares under any status but OPEN is not counted and not denied. "Whole position" is said only when the wallet's whole list of holdings was read.
+
+**UFC.** An ended bout opens the favourite of the bout immediately after it, once. The Polymarket market for a bout has to be the same two fighters, and its outcome ids are passed on.
+
+**Timed exits.** A reached stop waiting for its bid ranks ahead of everything, and windows open now rank ahead of windows not yet due, in both the row selection and the quote budget. Reached stops are counted in the coverage report.
+
+**Evidence.** A game whose result is not settled is in no score: two equally new exports naming different winners, or a closing score followed by a later row in play. The evaluation reports how many (`unresolvedGames`).
+
+### Policies decided in this follow-up
+
+| Question | Policy |
+| --- | --- |
+| A target or stop that is not a whole cent | Refused at entry. One stored earlier is shown exactly and left alone |
+| The same level edited in two tabs | Conflict: nothing saved, the stored value is shown, the other box keeps what was typed |
+| Stored journal text that cannot be parsed | An error state. No writes, no alert changes, and a way to set it aside that keeps the text |
+| A scoreboard that says a tennis match is not in play | No live estimate and no set-break call anywhere until it says otherwise |
+| More shared notes than a phone can be shown | Three per wake-up, one wake-up per run, 15 minutes: about 45. Past that the oldest age out. Not a digest |
+| A wallet holding with shares under an unknown status | The market is unread: no add, and no "sold out" |
+| A trade in the second a tape stopped in | In no figure |
+| Two equally new exports that disagree about a final | The game is unresolved and in no score |
+| UFC bouts listed with the same start time | The order between them is not known, so only "used once" applies |
+| The two older disputed wallet checks | Unchanged, as before |
+
 ## What the 420cb5b follow-up changed (December 28, 2026)
 
 **A button on the sheet is a market, not a row.** Each outcome button on the position sheet is made for one Kalshi ticker and keeps it while the sheet is open. Its label, its price and what a tap on it picks are worked out from that ticker against the matchup as the page has it at that moment, and the buttons keep their places. With a box in focus the sheet is updated in place, so the buttons are refreshed in place too, without taking the focus. A market that has left the list says so on its button and cannot be picked. Polymarket's own id for each outcome now travels from the server to the page, is stored with the position, and a holding is not priced from a different outcome of the same market.
@@ -226,6 +273,7 @@ Its push address (the key to its alerts there), its armed alerts and switch-off 
 - Schema changes are a numbered, append-only list (`MIGRATIONS`). The count applied is kept in `kv` (`schema`), so a start applies only what is new. Every change is an added column or table, so the previous logger build runs on the new schema unchanged: to roll back, redeploy the previous commit. Nothing needs to be undone in the database.
 - The page and the logger can be released in either order. A new page works with an old logger (unknown fields are ignored, research alerts simply stay as they were). An old page works with a new logger until that phone has loaded the new page once: from then on a request without a revision is refused, and the old tab shows the change as not saved.
 - A new logger with an old build of the app clears nobody from the injury report by absence, because the old build does not say which teams the report covers. Release the app first, or together.
+- The 935881e follow-up adds one column (`inj.aid`). The previous logger build runs on it unchanged. `inj.gone` now holds the time the first report without a player was read (it held the time of the run); either build reads either. The app's games feed gains `rosterIds` and `injAt`, which an older logger ignores; this logger with an older app counts two boards as two reports, as before. The page keeps a damaged journal under `ce-journal-damaged` and never deletes it.
 - The 420cb5b follow-up adds no column, table or index. It starts writing `gsnaps.pre_k = 0` on new rows (the previous build left it empty and reads either), and a new value, `-2`, in `rules.fired` for an alert that ran out: the previous logger and the previous page both treat any negative value as "not armed", so going back needs nothing undone. The app now sends `roster` in the games feed; a logger from before this ignores it, and this logger with an older app clears players on coverage alone, as before. Release the app first, or together.
 - The 1f3f333 follow-up adds three columns (`subs.gen`, `gsnaps.pre`, `gsnaps.pre_k`) and four indexes. The previous logger build runs on them unchanged. A sign-up made before it has no `gen`, which is treated as its own generation.
 - The earlier follow-up adds five columns and one table (`notes`). The previous logger build runs on them unchanged. One thing to know about going back: shared notes moved from one stored list to the `notes` table, so a note written by the new build in the minute before a rollback is not sent by the old one.
@@ -234,7 +282,7 @@ Its push address (the key to its alerts there), its armed alerts and switch-off 
 
 ## Checks
 
-`npm test` runs `scripts/checks.js`, `scripts/review-checks.js`, `scripts/audit-checks.js`, `scripts/followup-checks.js`, `scripts/followup2-checks.js` and `scripts/followup3-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
+`npm test` runs `scripts/checks.js`, `scripts/review-checks.js`, `scripts/audit-checks.js`, `scripts/followup-checks.js`, `scripts/followup2-checks.js`, `scripts/followup3-checks.js` and `scripts/followup4-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
 
 ## Evidence
 

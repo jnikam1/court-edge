@@ -230,7 +230,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
       const f = await flow({ a: { ticker: 'F1-AAA' }, b: { ticker: 'F1-BBB' } });
       assert.deepStrictEqual(f.m10, { a: 67, b: 20, n: 3 }, 'Yes on A is A; No on A and Yes on B are B'); assert.deepStrictEqual(f.m60, { a: 667, b: 20, n: 4 }); assert.strictEqual(f.big[0].usd, 600); assert.strictEqual(f.since, null);
       tape = { 'F2-AAA': Array.from({ length: 5000 }, (x, i) => T('yes', 1, 0.5, i)), 'F2-BBB': [] };
-      const busy = await flow({ a: { ticker: 'F2-AAA' }, b: { ticker: 'F2-BBB' } }); assert.strictEqual(busy.m60, null, 'three full pages that only reach back 50 minutes cannot speak for the hour'); assert.strictEqual(busy.complete, false); assert.ok(busy.m10.n >= 599 && busy.m10.n <= 602); assert.ok(busy.since >= 2998 && busy.since <= 3001); assert.strictEqual(busy.all.a, 1500);
+      const busy = await flow({ a: { ticker: 'F2-AAA' }, b: { ticker: 'F2-BBB' } }); assert.strictEqual(busy.m60, null, 'three full pages that only reach back 50 minutes cannot speak for the hour'); assert.strictEqual(busy.complete, false); assert.ok(busy.m10.n >= 599 && busy.m10.n <= 602); assert.ok(busy.since >= 2998 && busy.since <= 3001); assert.strictEqual(busy.all.a, 1499); // 1499, not 1500 (935881e follow-up): the tape stopped in the second of its oldest trade, the rest of that second may be on the page it did not read, so that second is in no figure
     } finally { global.fetch = realFetch; }
   });
   await check('engine: the UFC money test opens only on a large one-sided ten minutes, once per fighter per phase, both ways', async () => {

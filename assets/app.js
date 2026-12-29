@@ -6,6 +6,9 @@
   var has = function (x) { return x !== null && x !== undefined; };
   var cents = function (x) { return has(x) ? Math.round(x * 100) + '¢' : '–'; };
   var c1 = function (x) { return (x * 100).toFixed(1) + '¢'; };
+  // A price that is acted on or stored (a bid a sale would be recorded at, a level an alert fires at, an exit) is shown
+  // as it is: whole cents as "26¢", anything else to a tenth of a cent ("25.6¢"). cents() rounds, and is for estimates.
+  var pe = function (x) { return !has(x) ? '–' : Math.abs(x * 100 - Math.round(x * 100)) > 1e-6 ? (Math.round(x * 1000) / 10).toFixed(1) + '¢' : cents(x); };
   var pct = function (x) { return has(x) ? (x * 100).toFixed(1) + '%' : '–'; };
   // A player is called by last name; a team keeps its whole name (New York, Trail Blazers).
   var TEAMS = {}; try { TEAMS = JSON.parse(localStorage.getItem('ce-teams') || '{}') || {}; } catch (e) { TEAMS = {}; }
@@ -197,7 +200,7 @@
       var failed = function (e) { if (e && e.status === 403) { subDead(); done(); return; } freshR(); var x = ruleById(id); if (x) { x.remote = false; x.sync = 'failed'; if (e && e.armed) x.syncWhy = 'armed'; else delete x.syncWhy; saveR(); }
         tellLeft(x); if (x && !x.retire && !x.paused && x.pos !== null && x.pos !== undefined && !syncTries[id]) tell('Alert not confirmed', 'The alert server could not be reached, so it is still watching this position\'s alert as it was before your change. It will be tried again.');
         draw(); retrySync(id); done(); };
-      if (r && r.fired && !r.retire) { done(); return; } // reached here already: the logger's copy is left to fire and push on its own
+      if (r && r.fired && !r.retire && !r.oldThere) { done(); return; } // reached here already: the logger's copy is left to fire and push on its own (unless it is an older version of the alert: oldThere)
       if (!want) { // paused or removed here: switched off there, as a recorded change
         // The logger's ANSWER decides whether it is off, not the fact that it answered. "stale, off: false" means the
         // logger holds a newer change to this alert than the one sent and still has it armed: nothing was switched
@@ -215,7 +218,7 @@
         //     request speaks for it. This one is dropped.
         //   - it is still off at the revision this request carried: the tap stands, and it is sent once more.
         var sentRev = null;
-        var intent = function () { freshR(); var y = ruleById(id); if (y) return y.retire ? { state: 'off', rev: y.rev } : y.fired ? { state: 'fired' } : y.paused ? { state: 'off', rev: y.rev } : { state: 'on', rev: y.rev }; return G[id] ? { state: 'off', rev: G[id].rev } : { state: 'none' }; };
+        var intent = function () { freshR(); var y = ruleById(id); if (y) return y.retire || (y.fired && y.oldThere) ? { state: 'off', rev: y.rev } : y.fired ? { state: 'fired' } : y.paused ? { state: 'off', rev: y.rev } : { state: 'on', rev: y.rev }; return G[id] ? { state: 'off', rev: G[id].rev } : { state: 'none' }; };
         var off = function (rv, again) {
           sentRev = rv;
           return lg('/rules/delete', { endpoint: sub.endpoint, id: id, rev: rv }).catch(function (e) { if (e && e.status === 403) throw e; return lg('/rules', { endpoint: sub.endpoint, id: id, rev: rv, off: true }); }) // the same record by a second route, tried at once
@@ -237,6 +240,7 @@
             if (d && d.superseded) { draw(); done(); var z = ruleById(id); if (z && !z.fired && !z.paused && !z.remote) syncRule(id); else if (z && z.paused && z.sync) syncRule(id); return; }
             var x = ruleById(id);
             if (x && x.retire && x.rev === sentRev) { R = R.filter(function (y) { return y.id !== id; }); saveR(); } // a removal kept on the alert itself (see dropRule): confirmed, so the alert goes now
+            else if (x && x.fired && x.oldThere) { delete x.oldThere; x.remote = false; x.sync = null; delete x.syncWhy; saveR(); } // the older version the logger had is off: this alert stays here as reached
             else if (x && x.paused && x.rev === sentRev) { x.remote = false; x.sync = null; delete x.syncWhy; saveR(); }
             if (!x && G[id]) { delete G[id]; saveG(); }
             draw(); done(); }).catch(failed);
@@ -384,7 +388,12 @@
         // ...and the price has to be from AFTER the alert was made or last changed. An 86c bid seen twenty seconds before
         // a new 80c alert was firing it at once, when the bid by then was 26c.
         if (Q.seen[r.event] < (r.rev || (r.created || 0) * 1000)) return;
-        var k = sideNow(r, m); var s = k && m[k]; if (!s) return; if (ruleHit(r, s)) { r.fired = nowS(); hit.push(r); } });
+        var k = sideNow(r, m); var s = k && m[k]; if (!s) return;
+        // Reached here. If the logger never confirmed this alert as it stands (a change to it is still on its way, or
+        // failed), what the logger has is an OLDER version of it, at the old level, and that one is now nobody's: it is
+        // marked to be switched off there (oldThere), and that is retried like any other owed change. A target moved
+        // from 80c to 90c while the logger was unreachable, then reached on the page at 92c, left 80c armed for good.
+        if (ruleHit(r, s)) { r.fired = nowS(); if (r.sync === 'failed' || r.sync === 'pending' || r.sync === 'conflict') r.oldThere = true; hit.push(r); } });
       if (!hit.length) return;
       saveR(); // shown even if the device could not store it
       mine += hit.length; badge(); if (al.sound) beep();
@@ -397,7 +406,9 @@
   // are compared, for the address this phone has now, and every difference goes through syncRule. The phone's list is
   // read from the shared storage first, so this is never done from one tab's old copy. An alert the logger has that
   // this phone has no record of is left alone: only an alert this phone removed (kept in G) is removed there.
+  var pulledAt = 0;
   function pullRules() {
+    pulledAt = Date.now();
     withSub(function (sub, lost) {
       freshR();
       if (!sub && lost) return; // the subscription could not be looked up: nothing is concluded from that
@@ -407,15 +418,25 @@
         var by = {}; (d.rules || []).forEach(function (x) { by[x.id] = x; }); var ch = false; var done2 = [];
         R.forEach(function (r) { var x = by[r.id]; var want = !r.fired && !r.paused && !r.retire;
           // An alert being removed (retire): still armed there, the removal is sent again; not armed there, it has done its job.
-          if (r.retire) { if (x && !x.fired) { if (!syncing[r.id]) syncRule(r.id); } else if (!syncing[r.id]) { done2.push(r.id); ch = true; } return; }
+          // (Listed at all, armed or not: an alert that has been reached there can still have its push waiting to be
+          // sent, and the removal is what cancels it. Only when the logger no longer lists it has the removal done its job.)
+          if (r.retire) { if (x) { if (!syncing[r.id]) syncRule(r.id); } else if (!syncing[r.id]) { done2.push(r.id); ch = true; } return; }
           if (x && x.fired && !r.fired && (x.rev || 0) >= (r.rev || 0) && Math.abs(x.price - r.price) < 1e-9 && x.op === r.op) { // (the logger's copy must be at least as new as this one: an alert set again here is not "reached" by the touch before that)
             r.fired = x.fired > 0 ? x.fired : nowS(); r.gone = x.fired < 0; if (x.fired === -2) r.expired = true; else delete r.expired; r.remote = true; r.sync = null; ch = true; return; } // it fired there, as the alert this phone still has (-1: its market closed first; -2: it ran out after four days with the market still open)
-          if (r.fired || syncing[r.id]) return; // reached here already (the logger's copy is left to fire and push on its own), or a change is already on its way
+          // Reached here already. The logger's copy is left to fire and push on its own only if it IS this alert: the same
+          // market, direction and level. One with other terms is an older version (see checkRules), and is switched off.
+          if (r.fired) { var other = !!x && !x.fired && !(x.ticker === r.ticker && x.op === r.op && Math.abs(x.price - r.price) < 1e-9);
+            if (other) { if (!r.oldThere) { r.oldThere = true; ch = true; } if (!syncing[r.id]) syncRule(r.id); } else if (r.oldThere && !syncing[r.id]) { delete r.oldThere; ch = true; }
+            return; }
+          if (syncing[r.id]) return; // a change is already on its way
           var same = !!x && !x.fired && x.ticker === r.ticker && x.op === r.op && Math.abs(x.price - r.price) < 1e-9;
           if (want && same) { if (!r.remote || r.sync) { r.remote = true; r.sync = null; ch = true; } return; }
           if (!want && !(x && !x.fired)) { if (r.remote || r.sync) { r.remote = false; r.sync = null; ch = true; } return; } // paused here and not armed there: confirmed
           if (r.remote) { r.remote = false; ch = true; } syncRule(r.id); }); // missing or different there, or armed there and paused here
-        Object.keys(G).forEach(function (id) { if (by[id] && !by[id].fired) { if (!syncing[id]) syncRule(id); } else { delete G[id]; saveG(); } }); // removed here: removed there if it is still armed, otherwise the record has done its job
+        // Removed here: removed there for as long as the logger lists it, reached or not. A reached alert whose push is
+        // still waiting (the push service was down) was "done" by this rule before, the removal was forgotten, and the
+        // push went out later for a position that had been deleted.
+        Object.keys(G).forEach(function (id) { if (by[id]) { if (!syncing[id]) syncRule(id); } else { delete G[id]; saveG(); } });
         if (done2.length) R = R.filter(function (r) { return done2.indexOf(r.id) < 0; });
         if (ch) { saveR(); renderRules(); if (location.hash === '#positions') renderJournal(true); }
       }).catch(function (e) { if (e && e.status === 403) subDead(); });
@@ -483,7 +504,7 @@
             // An alert that belonged to a tracked position (its target or stop) and is now on the other team, or whose
             // position is closed or gone, stops belonging to it. Left attached, closing the Denver position would delete
             // what had become a Kansas City alert.
-            if (x.pos !== null && x.pos !== undefined) { freshJ(); var own = jById(x.pos); if (!own || own.status !== 'open' || (own.ticker && x.ticker && own.ticker !== x.ticker)) x.pos = null; } }); } // a paused alert stays paused: syncRule only switches it off
+            if (x.pos !== null && x.pos !== undefined && (freshJ(), !jBad)) { var own = jById(x.pos); if (!own || own.status !== 'open' || (own.ticker && x.ticker && own.ticker !== x.ticker)) x.pos = null; } }); } // a paused alert stays paused: syncRule only switches it off
         else r = addRule(m, st.side, st.op, st.price);
         if (!r) { say('Not saved', STORE_FAIL); return; }
         st.done = true; closeSheet(); say(edit ? 'Alert updated' : 'Alert set', ruleText(r) + '.'); refreshMarks(); if (location.hash === '#alerts') renderRules(); });
@@ -641,7 +662,7 @@
         f.appendChild(i); return f; };
       var grid = el('div', 'fgrid');
       add(grid, num('price', 'Entry price, ¢', has(st.price) ? Math.round(st.price * 100) : null, function (v) { st.price = v === undefined ? undefined : Math.round(v) === v ? v / 100 : undefined; }, 1, 99), num('qty', 'Contracts', st.qty, function (v) { st.qty = v === undefined ? undefined : Math.round(v) === v ? v : undefined; }, 1, 1000000), // contracts are whole: 1.9 is not a quantity (it used to be saved as 1)
-        num('target', 'Target, ¢ (optional)', has(st.target) ? Math.round(st.target * 100) : null, function (v) { st.target = v === undefined ? undefined : has(v) ? v / 100 : null; }, 2, 99, true), num('stop', 'Stop, ¢ (optional)', has(st.stop) ? Math.round(st.stop * 100) : null, function (v) { st.stop = v === undefined ? undefined : has(v) ? v / 100 : null; }, 1, 98, true));
+        num('target', 'Target, ¢ (optional)', has(st.target) ? Math.round(st.target * 100) : null, function (v) { st.target = v === undefined ? undefined : !has(v) ? null : Math.round(v) === v ? v / 100 : undefined; }, 2, 99, true), num('stop', 'Stop, ¢ (optional)', has(st.stop) ? Math.round(st.stop * 100) : null, function (v) { st.stop = v === undefined ? undefined : !has(v) ? null : Math.round(v) === v ? v / 100 : undefined; }, 1, 98, true));
       box.appendChild(grid);
       box.appendChild(sumLine); paintSum();
       // Says so on the sheet when the page has moved under it since the person last acted (see st.ack).
@@ -688,7 +709,7 @@
           else if (pend && (old.qty !== pv.qty || Math.abs(old.price - pv.price) > 1e-9)) say('Check the total', 'The fee or the quote changed behind this sheet while it was open. With the numbers in the boxes now it is ' + money(pv.cost) + ' in all' + (pv.fee > 0 ? ', of which ' + money(pv.fee) + ' is the fee' : '') + '. Check it and tap Save again.');
           else if (Math.abs(old.cost - pv.cost) > 1e-9) say('The total has changed', 'It was ' + money(old.cost) + ' in all when you last looked and is ' + money(pv.cost) + ' now' + (Math.abs(old.fee - pv.fee) > 1e-9 ? ' (the fee is ' + money(pv.fee) + ', not ' + money(old.fee) + ')' : '') + '. Check it and tap Save again.');
           else say('The numbers have changed', 'Something on the sheet changed with the market since you last looked. Check it and tap Save again.'); return; }
-        if (!rec || st.target === undefined || st.stop === undefined) { say('Check the numbers', 'Entry price is a whole number of cents from 1 to 99, and contracts is a whole number of 1 or more. Target and stop can be left empty.'); return; }
+        if (!rec || st.target === undefined || st.stop === undefined) { say('Check the numbers', 'Entry price is a whole number of cents from 1 to 99, and contracts is a whole number of 1 or more. Target and stop are whole cents too, and can be left empty.'); return; }
         if (has(st.target) && st.target <= st.price) { say('Check the target', 'The target has to be above the entry price.'); return; }
         if (has(st.stop) && st.stop >= st.price) { say('Check the stop', 'The stop has to be below the entry price.'); return; }
         // A quantity prefilled from a quote never goes past what that quote offered. (Half a contract offered used to prefill one.)
@@ -697,11 +718,11 @@
         var x = { id: Date.now(), t: nowS(), venue: st.venue, source: typed ? 'manual' : 'quote', quoteAt: typed || !st.q ? null : Math.floor(st.q.at / 1000), offered: typed || !st.q || !has(st.q.size) ? null : st.q.size, event: d.event, ticker: st.tk || d[k2].ticker, title: titleOf(d), side: k2, name: d[k2].name, price: rec.price, qty: rec.qty, fee: fee, cost: rec.cost, filled: st.venue === 'kalshi' ? st.fill : undefined, fm: st.venue === 'kalshi' && has(d.feeMult) && d.feeMult !== 1 ? d.feeMult : undefined,
           // the market that was PICKED (st.pin), never the one the page happens to list at the tap
           cond: st.venue === 'polymarket' ? (st.pin ? st.pin.cond : pm2 ? pm2.cond || null : null) : undefined, token: st.venue === 'polymarket' && st.pin && st.pin.token ? st.pin.token : undefined, target: st.target, stop: st.stop, read: d.read ? d.read.level : 'none', readTitle: d.read ? d.read.title : '', fair: d.model && d.model.live ? (k2 === 'a' ? d.model.live.a : 1 - d.model.live.a) : null, status: 'open', exit: null };
-        freshJ(); J.unshift(x);
-        if (saveJ() === false) { J = J.filter(function (y) { return y !== x; }); say('Not saved', STORE_FAIL); return; } // the device did not keep it: no "tracked", and no alerts for a position that is not there
+        var put = updateJ(function (list) { list.unshift(x); });
+        if (!put.ok) { sayJ(put); return; } // the device did not keep it: no "tracked", and no alerts for a position that is not there
         st.done = true; var set = []; var lost = false;
         if (st.venue === 'kalshi' && st.alert) { if (has(st.target)) { if (addRule(d, k2, 'bid>=', st.target, x.id)) set.push(cents(st.target)); else lost = true; } if (has(st.stop)) { if (addRule(d, k2, 'bid<=', st.stop, x.id)) set.push(cents(st.stop)); else lost = true; } }
-        if (lost) { x.alertsOwed = true; saveJ(); } // on record with the position, so the alert is made the next time the device has room (mendAlerts)
+        if (lost) updateJ(function (list) { var y = rowJ(list, x.id); if (y) y.alertsOwed = true; }); // on record with the position, so the alert is made the next time the device has room (mendAlerts)
         closeSheet(); say('Position tracked', last(x.name) + ', ' + x.qty + ' at ' + cents(x.price) + ' on ' + VENUES[st.venue] + (set.length ? '. Alerts at ' + set.join(' and ') : '') + (lost ? '. An alert could not be kept on this device.' : '') + '.', '#positions'); refreshMarks(); if (cur.d) calcOut(cur.d); if (location.hash === '#positions') renderJournal(true, true);
       });
       add(box, go, el('div', 'small', 'This is a record you keep on this device. It does not place, change or cancel any order on ' + VENUES[st.venue] + '.' + (st.venue === 'polymarket' ? ' Polymarket fees are not included, and alerts only watch Kalshi prices.' : '')));
@@ -1622,18 +1643,46 @@
     // Opening Positions also checks its alerts against the alert server when one of them is not confirmed there (a
     // change that was still on its way when the app was last closed, or one the device could not store at the time).
     // That check used to happen only when the Alerts tab was opened.
-    if (h === '#positions') { show('positionsView'); renderJournal(); badge(); backTo(h); if (Object.keys(G).length || R.some(function (r) { return r.retire || (!r.fired && r.pos !== null && r.pos !== undefined && (r.sync || (!r.remote && !r.paused))); })) pullRules(); return; } // ...or a removal is still owed
+    if (h === '#positions') { show('positionsView'); renderJournal(); badge(); backTo(h); // A position's card says what its alert is doing, so the alerts are compared with the logger's list on the way in
+      // (at most every ten seconds): one that was reached or ran out there while the app was closed is not "Alert on".
+      if (Object.keys(G).length || R.some(function (r) { return r.retire || r.oldThere || (r.pos !== null && r.pos !== undefined && !r.fired); })) { if (Date.now() - pulledAt > 10000 || Object.keys(G).length || R.some(function (r) { return r.retire || r.oldThere || (!r.fired && r.sync); })) pullRules(); } return; }
     show('discoverView'); drawFilters(); renderDiscover(); loadDiscover(); badge(); backTo(h);
   }
 
 
   // ---------- cost to act, and your own journal ----------
-  var J = []; var rawJ = null; try { rawJ = localStorage.getItem('ce-journal'); J = JSON.parse(rawJ || '[]') || []; } catch (e) { J = []; } if (!Array.isArray(J)) J = [];
-  // The journal is shared by every tab, like the alerts. freshJ takes the stored copy before anything is decided from
-  // it (every redraw of Positions starts with it); saveJ answers whether the device kept the write (false: storage full
-  // or blocked), and whoever asked for the change undoes it and says so.
-  function freshJ() { var a = null; try { a = localStorage.getItem('ce-journal'); } catch (e) { return; } if (typeof a === 'string' && a !== rawJ) { try { var v = JSON.parse(a); if (Array.isArray(v)) J = v; } catch (e) {} rawJ = a; } }
-  function saveJ() { var raw = JSON.stringify(J); try { localStorage.setItem('ce-journal', raw); } catch (e) { return false; } rawJ = raw; return true; }
+  // ---- The journal (your positions). It lives in this device's storage, and every tab of the app has its own copy in
+  // memory (J). Two rules keep the tabs from undoing each other:
+  //   1. There is ONE way to change it (updateJ). It reads the list as the device has it at that moment, hands that list
+  //      to the caller to change by id, and writes it back. A tab's own copy is never written over what another tab
+  //      saved. (Delete and Reopen on a closed row used to write this tab's copy: with a position saved in another tab
+  //      a moment before, Delete left no positions at all and Reopen left only the old one.)
+  //   2. Nothing is shown as done, and no alert is made or removed, until the device has kept the change.
+  // A stored journal that cannot be read (damaged text, or not a list) is NOT an empty journal: nothing is written over
+  // it, no alert is removed because "its position is gone", and Positions says so and offers to set it aside (jBad).
+  var J = []; var rawJ = null; var jBad = false;
+  function readJ() {
+    var a; try { a = localStorage.getItem('ce-journal'); } catch (e) { return { ok: false, why: 'blocked' }; }
+    if (a === null || a === undefined || a === '') return { ok: true, raw: null, list: [] };
+    try { var v = JSON.parse(a); if (Array.isArray(v) && v.every(function (x) { return x && typeof x === 'object' && !Array.isArray(x); })) return { ok: true, raw: a, list: v }; } catch (e) {}
+    return { ok: false, why: 'unreadable', raw: a };
+  }
+  function freshJ() { var r = readJ(); if (!r.ok) { if (r.why === 'unreadable') { jBad = true; rawJ = r.raw; } return; } jBad = false; if (r.raw !== rawJ || (r.raw === null && J.length)) { J = r.list; rawJ = r.raw; } }
+  // change(list) edits the stored list in place, finding its rows by id, and returns nothing; or returns a word saying
+  // why nothing should be changed. Answers { ok } or { ok: false, why }: 'unreadable', 'blocked' (storage cannot be read),
+  // 'store' (the device did not keep the write), or the caller's own word. On anything but ok, J is what is stored.
+  function updateJ(change) {
+    var r = readJ(); if (!r.ok) { if (r.why === 'unreadable') { jBad = true; rawJ = r.raw; } return { ok: false, why: r.why }; }
+    jBad = false; var list = r.list; var stop = change(list);
+    if (stop) { J = r.raw === null ? [] : JSON.parse(r.raw); rawJ = r.raw; return { ok: false, why: stop }; }
+    var raw = JSON.stringify(list);
+    try { localStorage.setItem('ce-journal', raw); } catch (e) { J = r.raw === null ? [] : JSON.parse(r.raw); rawJ = r.raw; return { ok: false, why: 'store' }; }
+    J = list; rawJ = raw; return { ok: true };
+  }
+  var JBAD = 'The positions saved on this device could not be read, so nothing was changed. Open Positions to see what can be done.';
+  var sayJ = function (res) { if (res.why === 'unreadable') say('Positions could not be read', JBAD); else say('Not saved', STORE_FAIL); };
+  var rowJ = function (list, id) { for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i]; return null; };
+  freshJ();
   var jById = function (id) { for (var i = 0; i < J.length; i++) if (J[i].id === id) return J[i]; return null; };
   claimRules(J); // settle, once, who owns the alerts saved before ownership was recorded
   var takerFee = Core.takerFee; // Kalshi rounds the fee up per order
@@ -1687,28 +1736,39 @@
     if (cs.mode === 'rest') out.appendChild(el('div', 'small', 'A resting order only fills if someone sells to you, often right after the score moves against you.' + (d.makerFee ? ' This market charges a small fee on resting orders too, about a quarter of the normal one. It is included above.' : ' Check the fee schedule for this market before relying on zero fees.')));
     mineOut(d, out);
   }
+  // Is the quote's outcome at row k the outcome this holding IS? One answer for every screen that prices a Polymarket
+  // holding. True when either side has no id to compare (a holding saved before ids were kept is priced as before).
+  function pmOutcome(x, tokens, k) { if (!x || x.token === undefined || x.token === null || !Array.isArray(tokens)) return true; var t = tokens[k === 'a' ? 0 : 1]; return t === undefined || t === null || String(t) === String(x.token); }
   // Your open positions on this matchup: what selling brings in right now, on the position's own venue, for the number
   // of contracts that are actually bid for. Three contracts bid is a sale of three, not of a hundred.
   function mineOut(d, out) {
     var mine = J.filter(function (x) { return x.event === d.event && x.status === 'open'; });
+    // (Two helpers this function needs are spelled out here as well, so it can be run on its own: the exact price,
+    // as pe() gives it, and the outcome check, as pmOutcome() gives it.)
+    var ex = function (p) { return has(p) && Math.abs(p * 100 - Math.round(p * 100)) > 1e-6 ? (Math.round(p * 1000) / 10).toFixed(1) + '¢' : cents(p); };
+    var sameOutcome = typeof pmOutcome === 'function' ? pmOutcome : function (x, tokens, k) { if (!x || x.token === undefined || x.token === null || !Array.isArray(tokens)) return true; var t = tokens[k === 'a' ? 0 : 1]; return t === undefined || t === null || String(t) === String(x.token); };
     mine.forEach(function (x) {
       var k = sideNow(x, d); if (!k) return; var v = venueOf(x); var pm = d.pm || d.polymarket || null; var nm = last(d[k].name);
       // When the page was read. A time that is there and unreadable is no time (0, never current). A page with no time
       // on it at all is valued as of now, and the line says so: this is an estimate to look at, never a record.
       var built = Core.stampMs(d.asOf); var undated = built === null && (d.asOf === undefined || d.asOf === null); var at = built !== null ? Math.min(Date.now(), built) : undated ? Date.now() : 0; var sq;
       if (v === 'polymarket' && x.cond && pm && pm.cond !== x.cond) { out.appendChild(el('div', 'small', 'Your ' + x.qty + ' on ' + nm + ' (' + VENUES[v] + '): the Polymarket market listed for this matchup now is not the one you bought, so there is no sell price for it here.')); return; }
+      // ...and the same OUTCOME of it, by the one check Positions uses (pmOutcome): the holding's own outcome id against
+      // the id the quote lists at the place it would be priced from. Positions withheld the sale and this line still
+      // said "selling now at 81¢, +$31, sell 62".
+      if (v === 'polymarket' && pm && !sameOutcome(x, pm.tokens, k)) { out.appendChild(el('div', 'small', 'Your ' + x.qty + ' on ' + nm + ' (' + VENUES[v] + '): Polymarket lists a different outcome at this place than the one you hold, so there is no sell price for it here.')); return; }
       // A Polymarket holding is valued at Polymarket's bid, by Polymarket's own time (its answer can be older than the page that carries it), with no Kalshi fee.
       if (v === 'polymarket') { var pb = pm && pm.bid ? pm.bid[k === 'a' ? 0 : 1] : null; sq = { bid: has(pb) && pb > 0 && pb < 1 ? pb : null, size: null, at: pm && Core.stampMs(pm.at) !== null ? Math.min(at || Date.now(), Core.stampMs(pm.at)) : at, why: pm && pm.shut ? 'shut' : pm && pm.crossed ? 'crossed' : null }; }
       else { var ok = Core.sellable({ bid: d[k].bid, ask: d[k].ask, size: d[k].bidSize }); sq = { bid: ok.ok ? ok.bid : null, size: has(d[k].bidSize) ? d[k].bidSize : null, at: at, why: ok.why }; }
       var sale = saleOf(x, sq); var bid = sale.bid; var pre = 'Your ' + x.qty + ' on ' + nm + (has(bid) ? ' at ' + cents(x.price) : '') + ' (' + VENUES[v] + '): ';
       var line = function (cls, text) { out.appendChild(el('div', cls, pre + text)); };
       if (!has(bid)) { line('small', (sale.why === 'crossed' ? 'the quote is crossed, so there is no sell price' : sale.why === 'shut' ? 'that market is closed to trading, so there is no sell price' : 'no sell price on ' + VENUES[v] + ' right now') + '.'); return; }
-      if (!sale.fresh) { line('small', sale.ageMs === null ? 'the ' + cents(bid) + ' quote has no readable time on it, so it is not used to value this.' : 'the ' + cents(bid) + ' quote is ' + agoMs(sale.ageMs) + ' old, too old to value it.'); return; }
+      if (!sale.fresh) { line('small', sale.ageMs === null ? 'the ' + ex(bid) + ' quote has no readable time on it, so it is not used to value this.' : 'the ' + ex(bid) + ' quote is ' + agoMs(sale.ageMs) + ' old, too old to value it.'); return; }
       if (undated) pre = 'This page did not say when its prices were read, so take this as a rough figure. ' + pre;
-      if (sale.depth === 'part') { line('verdict', 'only ' + sale.can + ' ' + (sale.can === 1 ? 'is' : 'are') + ' bid for at ' + cents(bid) + '. Selling those returns ' + money(sale.net) + ' after a ' + money(sale.fee) + ' fee. The other ' + sale.left + ' would sell lower, at prices not shown here.'); return; }
-      if (sale.depth === 'unknown') { line('verdict', 'the bid is ' + cents(bid) + ', but Kalshi has not said how many contracts it covers. If all ' + x.qty + ' sold there it would be about ' + money(sale.net) + ' after fees. That is an estimate, not a price for the whole position.'); return; }
+      if (sale.depth === 'part') { line('verdict', 'only ' + sale.can + ' ' + (sale.can === 1 ? 'is' : 'are') + ' bid for at ' + ex(bid) + '. Selling those returns ' + money(sale.net) + ' after a ' + money(sale.fee) + ' fee. The other ' + sale.left + ' would sell lower, at prices not shown here.'); return; }
+      if (sale.depth === 'unknown') { line('verdict', 'the bid is ' + ex(bid) + ', but Kalshi has not said how many contracts it covers. If all ' + x.qty + ' sold there it would be about ' + money(sale.net) + ' after fees. That is an estimate, not a price for the whole position.'); return; }
       var back = sale.net; var per = v === 'kalshi' ? bid - Core.FEES.taker * Core.feeMult(x.fm) * bid * (1 - bid) : bid; var free = Math.min(x.qty, Math.ceil(x.cost / Math.max(0.01, per)));
-      line('verdict', 'selling now at ' + cents(bid) + ' returns ' + money(back) + (v === 'kalshi' ? ' after a ' + money(sale.fee) + ' fee' : '') + ', ' + (back - x.cost >= 0 ? 'up ' : 'down ') + money(Math.abs(back - x.cost)) + '.' + (v === 'kalshi' ? '' : ' An estimate: Polymarket fees are not included and the size at this price is not known.') + (bid > x.price && free < x.qty ? ' Sell ' + free + ' to get your stake back and let ' + (x.qty - free) + ' ride.' : ''));
+      line('verdict', 'selling now at ' + ex(bid) + ' returns ' + money(back) + (v === 'kalshi' ? ' after a ' + money(sale.fee) + ' fee' : '') + ', ' + (back - x.cost >= 0 ? 'up ' : 'down ') + money(Math.abs(back - x.cost)) + '.' + (v === 'kalshi' ? '' : ' An estimate: Polymarket fees are not included and the size at this price is not known.') + (bid > x.price && free < x.qty ? ' Sell ' + free + ' to get your stake back and let ' + (x.qty - free) + ' ride.' : ''));
     });
   }
   function calc(d) {
@@ -1756,7 +1816,9 @@
       // one. If the quote lists a different id at the place this holding is priced from, the two do not describe the
       // same thing, and there is no sell price (other). A Denver holding was offered "Mark sold at 81¢" from the
       // Kansas City outcome of the same market. A position saved without a token is priced as before.
-      if (same && kp && x.token && q.tokens && has(q.tokens[kp === 'a' ? 0 : 1]) && String(q.tokens[kp === 'a' ? 0 : 1]) !== String(x.token)) { same = false; other = true; kp = null; }
+      // (pmOutcome is asked for by name, so this function can be run on its own; without it the same comparison is made here.)
+      var sameOut = typeof pmOutcome === 'function' ? pmOutcome(x, q && q.tokens, kp) : !(x.token !== undefined && x.token !== null && q && Array.isArray(q.tokens) && q.tokens[kp === 'a' ? 0 : 1] !== undefined && q.tokens[kp === 'a' ? 0 : 1] !== null && String(q.tokens[kp === 'a' ? 0 : 1]) !== String(x.token));
+      if (same && kp && !sameOut) { same = false; other = true; kp = null; }
       var pb = same && q.bid && kp ? q.bid[kp === 'a' ? 0 : 1] : null;
       return { bid: has(pb) && pb > 0 ? pb : null, size: null, at: q ? q.t : 0, listed: same, why: same && q.shut ? 'shut' : same && q.crossed ? 'crossed' : null, other: other, cond: q ? q.cond : null }; }
     var m = Q.by[x.event]; var k = sideNow(x, m); var sd = m && k ? m[k] : null; var ok = sd ? Core.sellable({ bid: sd.bid, ask: sd.ask, size: sd.bidSize }) : { ok: false, why: 'missing' };
@@ -1786,25 +1848,38 @@
     if (has(mf) && freshBid) c.appendChild(el('div', 'small', 'Model estimate: ' + pct0(mf) + ' to win, so holding is worth about ' + cents(mf) + ' a contract. Selling now pays ' + exact(bid) + '. ' + (bid - mf >= 0.03 ? 'By the model, selling now is the better side.' : mf - bid >= 0.03 ? 'By the model, holding is the better side.' : 'By the model it is about even.')));
     if (has(tgt) || has(stp)) {
       var kv = el('div', 'kv');
+      // No armed alert at a level: if one was there and is spent, say how. Reached, ran out after four days, or its
+      // market finished. (posAll is asked for by name, like freshJ: the card can be built without the rest of the page.)
+      var was = function (op, price) { var all = typeof posAll === 'function' ? posAll(x) : []; var f = all.filter(function (q) { return q.fired && q.op === op && Math.abs(q.price - price) < 1e-9; })[0];
+        return !f ? 'No alert' : f.expired ? 'Alert expired' : f.gone ? 'Alert ended, market closed' : 'Alert reached'; };
       var line = function (label, price, op) { var at = x.qty * price - feeAt(v, price, x.qty, x.fm) - x.cost; var hit = freshBid && (op === 'bid>=' ? bid >= price - 1e-9 : bid <= price + 1e-9); var r = ruleFor(op);
-        add(kv, el('span', 'k', label + ' ' + cents(price) + (hit ? ', reached' : has(bid) ? ', ' + Math.abs(Math.round((price - bid) * 100)) + '¢ away' : '')), el('span', 'num ' + (at >= 0 ? 'up' : 'down'), (at >= 0 ? '+' : '') + money(at)), el('span', 'small', v !== 'kalshi' ? 'No alert' : r ? (Math.abs(r.price - price) > 1e-9 ? 'Alert still at ' + cents(r.price) : r.paused ? 'Alert paused' : r.sync === 'failed' || r.sync === 'conflict' ? 'Alert not confirmed' : r.sync === 'pending' ? 'Alert saving' : 'Alert on') : 'No alert')); }; // "Alert on" only once the change has been confirmed
+        add(kv, el('span', 'k', label + ' ' + exact(price) + (hit ? ', reached' : has(bid) ? ', ' + Math.abs(Math.round((price - bid) * 100)) + '¢ away' : '')), el('span', 'num ' + (at >= 0 ? 'up' : 'down'), (at >= 0 ? '+' : '') + money(at)), el('span', 'small', v !== 'kalshi' ? 'No alert' : r ? (Math.abs(r.price - price) > 1e-9 ? 'Alert still at ' + exact(r.price) : r.paused ? 'Alert paused' : r.sync === 'failed' || r.sync === 'conflict' ? 'Alert not confirmed' : r.sync === 'pending' ? 'Alert saving' : r.remote ? 'Alert on' : 'Alert on, app open only') : was(op, price))); }; // "Alert on" only once the logger has confirmed it; without that it is watched while the app is open, and the label says so
       if (has(tgt)) line('Target', tgt, 'bid>='); if (has(stp)) line('Stop', stp, 'bid<=');
       c.appendChild(kv);
     }
     var seg = el('div', 'seg'); var btn = function (label, fn, on) { var b = el('button', '', label); b.type = 'button'; if (on !== undefined) b.setAttribute('aria-pressed', String(on)); b.addEventListener('click', fn); seg.appendChild(b); return b; };
     btn('Edit target and stop', function () { levelSheet(x); });
+    // One way to change the journal: the page's updateJ (read what is stored now, change it by id, write it, and only
+    // then call it done). It is asked for by name so this card can be built and tested without the rest of the page;
+    // where it is not there, the journal in memory is changed and saved, and put back if the device does not keep it.
+    var journalDo = function (change) {
+      if (typeof updateJ === 'function') return updateJ(change);
+      if (typeof freshJ === 'function') freshJ(); var snap = JSON.stringify(J); var stop = change(J);
+      if (!stop && saveJ() !== false) return { ok: true };
+      var old = JSON.parse(snap); J.length = 0; old.forEach(function (o) { J.push(o); }); return { ok: false, why: stop || 'store' }; };
     // The position as the journal has it at the tap, found again by id: another tab may have closed it (Positions takes
     // the stored journal before every redraw, and at once when another tab changes it). A write the device does not
     // keep is undone and reported, not shown as done.
     var close = function (status, exit, quoteAt) {
       // (freshJ is the page's own reader of the stored journal. It is asked for by name so this card can be built and
       // tested without the rest of the page; where it is not there, the journal in memory is all there is.)
-      if (typeof freshJ === 'function') freshJ(); // the journal as the device has it NOW: another tab's sale must not be overwritten by this tab's older copy
-      var y = null; for (var i = 0; i < J.length; i++) if (J[i].id === x.id) y = J[i];
-      if (!y || y.status !== 'open') { renderJournal(true, true); say('Already closed', 'This position was closed or removed in another tab.'); return; }
-      var was = { status: y.status, exit: y.exit, closed: y.closed, exitQuoteAt: y.exitQuoteAt };
-      y.status = status; y.exit = exit; y.closed = Math.floor(Date.now() / 1000); if (quoteAt) y.exitQuoteAt = Math.floor(quoteAt / 1000); else delete y.exitQuoteAt; // exitQuoteAt: when the price a one-tap sale used was true
-      if (saveJ() === false) { y.status = was.status; y.exit = was.exit; y.closed = was.closed; if (was.exitQuoteAt === undefined) delete y.exitQuoteAt; else y.exitQuoteAt = was.exitQuoteAt; renderJournal(true, true); say('Not saved', STORE_FAIL); return; }
+      // The journal as the device has it NOW, changed by id (journalDo): another tab's sale or new position is never
+      // overwritten by this tab's older copy.
+      var y = null;
+      var res = journalDo(function (list) { y = null; for (var i = 0; i < list.length; i++) if (list[i].id === x.id) y = list[i];
+        if (!y || y.status !== 'open') return 'closed';
+        y.status = status; y.exit = exit; y.closed = Math.floor(Date.now() / 1000); if (quoteAt) y.exitQuoteAt = Math.floor(quoteAt / 1000); else delete y.exitQuoteAt; }); // exitQuoteAt: when the price a one-tap sale used was true
+      if (!res.ok) { renderJournal(true, true); if (res.why === 'closed') say('Already closed', 'This position was closed or removed in another tab.'); else if (res.why === 'unreadable') say('Positions could not be read', 'The positions saved on this device could not be read, so nothing was changed.'); else say('Not saved', STORE_FAIL); return; }
       // Its alerts are looked up again NOW, from storage: this card may have been drawn before another tab gave the
       // position a target, and the list it was drawn with would leave that alert armed on a position that is closed.
       var left = dropOwn(y); renderJournal(true, true);
@@ -1834,8 +1909,9 @@
     // Deleting removes the record for good, so it takes two taps: the first arms the button for four seconds.
     var del = btn('Delete', function () {
       if (!del.armed) { del.armed = true; del.textContent = 'Tap again to delete'; if (typeof holdRedraw === 'function') holdRedraw(4000); setTimeout(function () { del.armed = false; del.textContent = 'Delete'; }, 4000); return; }
-      if (typeof freshJ === 'function') freshJ(); // delete from the journal as it is stored now, not from this tab's copy of it
-      var before = J; J = J.filter(function (y) { return y.id !== x.id; }); if (saveJ() === false) { J = before; renderJournal(true, true); say('Not saved', STORE_FAIL); return; }
+      // delete from the journal as it is stored now, by id, not from this tab's copy of it
+      var gone = journalDo(function (list) { for (var i = list.length - 1; i >= 0; i--) if (list[i].id === x.id) list.splice(i, 1); });
+      if (!gone.ok) { renderJournal(true, true); if (gone.why === 'unreadable') say('Positions could not be read', 'The positions saved on this device could not be read, so nothing was changed.'); else say('Not saved', STORE_FAIL); return; }
       var had = (typeof freshR === 'function' ? (freshR(), ownAll(x)) : rules).length; var left = dropOwn(x); renderJournal(true, true);
       // Said only when it is true, and at this moment what is true is that the removal has been ASKED for: the logger
       // has not answered yet. "Its alerts were removed too" was shown here while the logger was refusing the request,
@@ -1847,21 +1923,44 @@
   // Change a tracked position's target and stop, and keep its Kalshi alerts in step.
   function levelSheet(x) {
     var v = venueOf(x); var st = { target: has(x.target) ? x.target : null, stop: has(x.stop) ? x.stop : null };
+    // What the position had when this sheet opened. Save changes only the levels that differ from it (the ones changed
+    // HERE), and takes every other level from the journal as it is stored at the tap. A sheet opened at a target of 80¢
+    // in which only the stop was typed used to write its 80¢ back over a 90¢ target saved in another tab meanwhile,
+    // and re-arm the 80¢ alert on the logger.
+    var base = { target: st.target, stop: st.stop }; var inp = {}; var same = function (p, q) { return has(p) === has(q) && (!has(p) || Math.abs(p - q) < 1e-9); };
     var box = sheetShell('Target and stop', x.name + ' to win · ' + x.qty + ' at ' + cents(x.price) + ' on ' + VENUES[v]);
-    var num = function (label, val, set, min, max) { var f = el('label', 'field', label); var i = el('input'); i.type = 'number'; i.inputMode = 'numeric'; i.min = String(min); i.max = String(max); i.placeholder = 'None'; i.value = has(val) ? String(Math.round(val * 100)) : ''; i.addEventListener('input', function () { var n = parseFloat(i.value); set(i.value === '' ? null : n >= min && n <= max ? n / 100 : undefined); }); f.appendChild(i); return f; };
-    var grid = el('div', 'fgrid'); add(grid, num('Target, ¢', st.target, function (n) { st.target = n; }, 2, 99), num('Stop, ¢', st.stop, function (n) { st.stop = n; }, 1, 98)); box.appendChild(grid);
+    // Levels are whole cents: that is what the alert is checked against, and 80.4 typed here used to be saved as 0.804,
+    // shown as 80¢ everywhere, and not fire at an 80¢ bid. It is refused, not rounded. (A level stored before this is
+    // shown as it is stored.)
+    var show = function (val) { return has(val) ? String(Math.round(val * 1000) / 10) : ''; };
+    var num = function (key, label, val, set, min, max) { var f = el('label', 'field', label); var i = el('input'); i.type = 'number'; i.inputMode = 'numeric'; i.min = String(min); i.max = String(max); i.placeholder = 'None'; i.value = show(val); inp[key] = i; i.addEventListener('input', function () { var n = parseFloat(i.value); set(i.value === '' ? null : n >= min && n <= max && Math.round(n) === n ? n / 100 : undefined); }); f.appendChild(i); return f; };
+    var grid = el('div', 'fgrid'); add(grid, num('target', 'Target, ¢', st.target, function (n) { st.target = n; }, 2, 99), num('stop', 'Stop, ¢', st.stop, function (n) { st.stop = n; }, 1, 98)); box.appendChild(grid);
     var go = el('button', 'go pri', 'Save'); go.type = 'button';
     go.addEventListener('click', function () {
       if (sheetKey !== myKey) return; // this sheet has been closed
       if (st.target === undefined || st.stop === undefined) { say('Check the prices', 'Use whole cents between 1 and 99, or leave a box empty.'); return; }
-      if (has(st.target) && st.target <= x.price) { say('Check the target', 'The target has to be above the entry price.'); return; }
-      if (has(st.stop) && st.stop >= x.price) { say('Check the stop', 'The stop has to be below the entry price.'); return; }
-      // The position is read again from storage first. Another tab may have closed it while this sheet was open, and its
-      // levels (and two new alerts) were being saved onto a position that had already been sold.
-      freshJ(); var y = jById(x.id);
-      if (!y || y.status !== 'open') { closeSheet(); say('That position is closed', 'It was closed or removed in another tab, so its target and stop were not changed.'); renderJournal(true, true); return; }
-      x = y; freshR(); var own = posRules(x);
-      var was = [x.target, x.stop]; x.target = st.target; x.stop = st.stop; if (saveJ() === false) { x.target = was[0]; x.stop = was[1]; say('Not saved', STORE_FAIL); return; }
+      // The position is read again from storage, and changed there, in one step (updateJ). Another tab may have closed
+      // it while this sheet was open (its levels and two new alerts were being saved onto a position already sold), or
+      // changed a level. A level changed here AND changed there to something else is a conflict: nothing is saved, the
+      // sheet shows what is stored, and the person decides.
+      var mine = { target: !same(st.target, base.target), stop: !same(st.stop, base.stop) }; var cur = null; var clash = null; var y = null; var lv = null;
+      var res = updateJ(function (list) {
+        y = rowJ(list, x.id); if (!y || y.status !== 'open') return 'closed';
+        cur = { target: has(y.target) ? y.target : null, stop: has(y.stop) ? y.stop : null };
+        ['target', 'stop'].forEach(function (f) { if (mine[f] && !same(cur[f], base[f]) && !same(cur[f], st[f])) clash = clash || f; });
+        if (clash) return 'clash';
+        lv = { target: mine.target ? st.target : cur.target, stop: mine.stop ? st.stop : cur.stop };
+        if (has(lv.target) && lv.target <= y.price) return 'target'; if (has(lv.stop) && lv.stop >= y.price) return 'stop';
+        y.target = lv.target; y.stop = lv.stop; });
+      if (!res.ok) {
+        if (res.why === 'closed') { closeSheet(); say('That position is closed', 'It was closed or removed in another tab, so its target and stop were not changed.'); renderJournal(true, true); return; }
+        if (res.why === 'target') { say('Check the target', 'The target has to be above the entry price.'); return; }
+        if (res.why === 'stop') { say('Check the stop', 'The stop has to be below the entry price.'); return; }
+        if (res.why === 'clash') { // the sheet now starts from what is stored; what was typed in the other box is kept
+          var typed = st[clash]; ['target', 'stop'].forEach(function (f) { if (f === clash || !mine[f]) { st[f] = cur[f]; inp[f].value = show(cur[f]); } }); base = { target: cur.target, stop: cur.stop };
+          say('The ' + clash + ' was changed in another tab', 'It is ' + (has(cur[clash]) ? pe(cur[clash]) : 'not set') + ' there now, and you ' + (has(typed) ? 'entered ' + pe(typed) : 'cleared it') + '. Nothing was saved. The sheet shows what is stored: change it again if you still want to, and tap Save.'); renderJournal(true); return; }
+        sayJ(res); return; }
+      x = y; st.target = lv.target; st.stop = lv.stop; freshR(); var own = posRules(x);
       var lost = []; var kept = []; // levels whose alert this device did not keep; and, of those, the ones that still have an alert at the OLD price
       if (v === 'kalshi') {
         var m = Q.by[x.event]; var kq = sideNow(x, m); var tk = x.ticker || (m && kq && m[kq].ticker);
@@ -1879,11 +1978,11 @@
         // The levels are saved; an alert that could not be is owed. That is written on the position, so the alert is
         // made as soon as the device will keep it (mendAlerts) and the card says "No alert" at that level until then.
         // (of the levels that could not be kept, the ones that still have this position's alert, at its OLD price)
-        lost.forEach(function (name) { var op = name === 'target' ? 'bid>=' : 'bid<='; var r0 = own.filter(function (y) { return y.op === op; })[0]; if (r0) kept.push(name + ' alert is still at ' + cents(r0.price)); });
-        if (lost.length) { x.alertsOwed = true; saveJ(); } else if (x.alertsOwed) { delete x.alertsOwed; saveJ(); }
+        lost.forEach(function (name) { var op = name === 'target' ? 'bid>=' : 'bid<='; var r0 = own.filter(function (y) { return y.op === op; })[0]; if (r0) kept.push(name + ' alert is still at ' + pe(r0.price)); });
+        if (lost.length || x.alertsOwed) updateJ(function (list) { var z = rowJ(list, x.id); if (!z) return 'gone'; if (lost.length) z.alertsOwed = true; else delete z.alertsOwed; });
       }
       closeSheet();
-      var levels = (has(st.target) ? 'Target ' + cents(st.target) : 'No target') + ', ' + (has(st.stop) ? 'stop ' + cents(st.stop) : 'no stop');
+      var levels = (has(st.target) ? 'Target ' + pe(st.target) : 'No target') + ', ' + (has(st.stop) ? 'stop ' + pe(st.stop) : 'no stop');
       // What is true of each level is said: a new alert that could not be made is not set; an alert that could not be
       // CHANGED is still armed where it was. ("None is set there yet" was shown while the logger went on watching 80c.)
       if (lost.length && kept.length) say('Saved, but an alert was not changed', levels + '. This device could not store the change, so the ' + kept.join(' and the ') + '. It will be brought into line when the device has room.');
@@ -1917,9 +2016,10 @@
   // not remove it. They are removed here. Only when the journal itself was read from storage as a list: an unreadable
   // journal is not "no positions".
   function mendAlerts() {
-    var ch = false;
+    if (jBad) return; // an unreadable journal says nothing about which positions exist: no alert is made, changed or removed on its account
+    var ch = false; var paid = [];
     J.forEach(function (x) {
-      if (!x.alertsOwed) return; if (x.status !== 'open' || venueOf(x) !== 'kalshi') { delete x.alertsOwed; ch = true; return; }
+      if (!x.alertsOwed) return; if (x.status !== 'open' || venueOf(x) !== 'kalshi') { paid.push(x.id); ch = true; return; }
       var ok = true;
       [['bid>=', x.target], ['bid<=', x.stop]].forEach(function (o) {
         var mine2 = R.filter(function (r) { return r.pos === x.id && r.op === o[0] && !r.retire; }); var armed = mine2.filter(function (r) { return !r.fired; })[0];
@@ -1928,10 +2028,13 @@
         if (mine2.some(function (r) { return r.fired && Math.abs(r.price - o[1]) < 1e-9; })) return; // already reached at this level: nothing is owed
         if (!x.ticker || !addRuleRaw({ event: x.event, ticker: x.ticker, side: x.side, name: last(x.name), title: x.title, op: o[0], price: o[1], pos: x.id })) ok = false;
       });
-      if (ok) { delete x.alertsOwed; ch = true; }
+      if (ok) { paid.push(x.id); ch = true; }
     });
-    if (ch) saveJ();
-    if (typeof rawJ === 'string') { var openIds = {}; J.forEach(function (x) { if (x.status === 'open') openIds[x.id] = 1; });
+    if (ch) updateJ(function (list) { paid.forEach(function (id) { var y = rowJ(list, id); if (y) delete y.alertsOwed; }); });
+    // Alerts whose position is closed or gone are removed, by the journal as the DEVICE has it now, and only when that
+    // could be read as a list (the memory copy can be behind another tab; an unreadable journal is not "no positions").
+    var now0 = readJ();
+    if (now0.ok && now0.raw !== null) { var openIds = {}; now0.list.forEach(function (x) { if (x.status === 'open') openIds[x.id] = 1; });
       R.filter(function (r) { return !r.retire && r.pos !== null && r.pos !== undefined && !openIds[r.pos]; }).forEach(function (r) { dropRule(r.id); }); } // reached ones too: the logger may still have them armed (see posAll)
   }
   function posTick() { var open = J.filter(function (x) { return x.status === 'open'; }); if (open.length) quotes(open.map(function (x) { return x.event; }), pmHeld(open)).then(function () { if (location.hash === '#positions') renderJournal(true); }); }
@@ -1948,7 +2051,24 @@
     if ((typing || Date.now() < posHold) && noFetch && !force) return; // do not rebuild the list under someone typing a price, or between the two taps of a button that takes two
     posHold = 0;
     var po = $('pOpen'); po.replaceChildren();
-    if (!open.length) po.appendChild(el('div', 'empty', 'No open positions. Open any matchup and choose Track position. It then shows here with its current sell price and how far it is from your target and stop.'));
+    // The stored journal could not be read. That is said, with what it means and one way out; it is never drawn as
+    // "No open positions". Whatever this tab still has in memory from before is shown under it, read-only in effect:
+    // every change goes through updateJ, which refuses while the stored text is unreadable.
+    if (jBad) {
+      var jb = el('div', 'flag'); var jt = el('div', '');
+      add(jt, el('b', '', 'The positions saved on this device could not be read.'), el('div', 'small', 'The saved text is damaged. Nothing has been changed or removed, and the alerts that belong to those positions are left as they are. You can set the damaged list aside (it is kept on this device, not deleted) and start a new one.'));
+      var jgo = el('button', 'go', 'Set it aside and start a new list'); jgo.type = 'button';
+      jgo.addEventListener('click', function () {
+        var raw = null; try { raw = localStorage.getItem('ce-journal'); } catch (e) { raw = null; }
+        // Their alerts first: each becomes an alert of its own (no position), so starting a new list does not read as
+        // "their positions are gone" and switch them off. If the device will not keep that, nothing is started.
+        freshR(); var held = R.filter(function (r) { return r.pos !== null && r.pos !== undefined; }); var posWas = held.map(function (r) { return r.pos; }); held.forEach(function (r) { r.pos = null; });
+        if (held.length && saveR() === false) { held.forEach(function (r, i) { r.pos = posWas[i]; }); say('Not saved', STORE_FAIL); return; }
+        try { if (typeof raw === 'string') localStorage.setItem('ce-journal-damaged', raw); localStorage.setItem('ce-journal', '[]'); } catch (e) { held.forEach(function (r, i) { r.pos = posWas[i]; }); saveR(); say('Not saved', STORE_FAIL); return; }
+        freshJ(); renderJournal(true, true); say('A new list was started', 'The damaged one is kept on this device under "ce-journal-damaged". Alerts that belonged to its positions are now on their own: check them in Alerts.'); });
+      jt.appendChild(jgo); add(jb, icon('alert'), jt); po.appendChild(jb);
+    }
+    if (!open.length && !jBad) po.appendChild(el('div', 'empty', 'No open positions. Open any matchup and choose Track position. It then shows here with its current sell price and how far it is from your target and stop.'));
     open.forEach(function (x) { po.appendChild(posCard(x)); });
     var net = done.reduce(function (q, x) { return q + pnlOf(x); }, 0); var wins = done.filter(function (x) { return pnlOf(x) > 0; }).length;
     var sum = $('jSum'); sum.replaceChildren();
@@ -1968,8 +2088,12 @@
       add(top, el('b', '', x.name), el('span', 'chip' + (pl > 0 ? ' good' : ' bad'), (x.status === 'sold' ? 'Sold at ' + (has(x.exit) && !Core.onCent(x.exit) ? c1(x.exit) : cents(x.exit)) + ', ' : x.status === 'won' ? 'Won, ' : 'Lost, ') + (pl >= 0 ? '+' : '') + money(pl)));
       add(c, top, el('div', 'small', VENUES[venueOf(x)] + (x.source === 'quote' ? ' · Saved at the quoted price · ' : ' · Entered by hand · ') + x.title + ' · ' + day(x.t) + ' ' + clock(x.t)), el('div', '', x.qty + ' contracts at ' + cents(x.price) + ', cost ' + money(x.cost)), el('div', 'small', 'App said: ' + (x.readTitle || 'nothing') + (has(x.fair) ? ' (model fair ' + cents(x.fair) + ')' : '')));
       var seg = el('div', 'seg'); var btn = function (label, fn) { var b = el('button', '', label); b.type = 'button'; b.addEventListener('click', fn); seg.appendChild(b); };
-      btn('Reopen', function () { x.status = 'open'; x.exit = null; saveJ(); renderJournal(); });
-      btn('Delete', function () { J = J.filter(function (y) { return y.id !== x.id; }); saveJ(); renderJournal(true); });
+      // Both go through updateJ, by id: the row is found in the journal as the device has it now, and nothing else in
+      // it is touched. If the device does not keep the change, the row stays exactly as it is and the banner says so.
+      btn('Reopen', function () { var res = updateJ(function (list) { var y = rowJ(list, x.id); if (!y) return 'gone'; if (y.status === 'open') return 'open'; y.status = 'open'; y.exit = null; delete y.closed; delete y.exitQuoteAt; });
+        renderJournal(res.ok ? false : true, true); if (!res.ok) { if (res.why === 'gone') say('Already removed', 'This position was removed in another tab.'); else if (res.why !== 'open') sayJ(res); } });
+      btn('Delete', function () { var res = updateJ(function (list) { var at = -1; for (var i = 0; i < list.length; i++) if (list[i].id === x.id) at = i; if (at < 0) return 'gone'; if (list[at].status === 'open') return 'open'; list.splice(at, 1); });
+        renderJournal(true, true); if (!res.ok) { if (res.why === 'open') say('That position is open again', 'It was reopened in another tab, so it was not deleted. Close or delete it from the open list.'); else if (res.why !== 'gone') sayJ(res); } });
       c.appendChild(seg); list.appendChild(c);
     });
     var by = $('jBy'); by.replaceChildren(); var groups = {};
@@ -2048,7 +2172,12 @@
     btn('Turn off', function () { if (!canPush) return; navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (sub) {
       if (!sub) return finishOff(true);
       var ep = sub.endpoint; offKeep(ep);
-      return sub.unsubscribe().then(function (ok) { if (ok === false) throw new Error('not given up'); }).then(function () { return finishOff(true); }, function () { offDone(); throw new Error('This phone could not turn its notifications off. Nothing was changed; try again.'); }); })
+      return sub.unsubscribe().then(function (ok) { if (ok === false) throw new Error('not given up'); }).then(function () {
+        // The browser has given the address up: from here no push can reach this phone, whatever the logger answers.
+        // The alerts stop saying "push to this device" now, not when the logger confirms. (With the logger refusing,
+        // the panel said the sign-off was not confirmed and every alert under it still said it would be pushed here.)
+        pu.on = false; freshR(); R.forEach(function (r) { r.remote = false; r.sync = null; }); saveR(); if (location.hash === '#alerts') renderRules();
+        return finishOff(true); }, function () { offDone(); throw new Error('This phone could not turn its notifications off. Nothing was changed; try again.'); }); })
       .then(function () { pu.msg = 'Alerts are off for this phone.'; pu.dead = false; freshR(); R.forEach(function (r) { r.remote = false; r.sync = null; }); saveR(); if (location.hash === '#alerts') renderRules(); loadLogger(); })
       .catch(function (e) { pu.msg = offPending() ? OFF_OWED + ' (' + e.message + ')' : e.message; renderPush(); }); });
     box.appendChild(seg);
@@ -2083,7 +2212,9 @@
       var a = el('a', 'row money'); a.href = '#m=' + encodeURIComponent(r.event); var tn = r.league === 'tennis'; var A = tn ? last(r.a.name) : r.a.name, B = tn ? last(r.b.name) : r.b.name; // players by last name, teams and fighters in full
       var top = el('div', 'top'); add(top, el('b', '', r.a.name + ' v ' + r.b.name), el('span', 'chip' + (r.state === 'live' ? ' live' : ''), r.label + (r.state === 'live' ? ' · ' + (r.text || 'in play') : ' · soon')));
       a.appendChild(top);
-      if (!r.f || !(r.f.a + r.f.b)) a.appendChild(el('div', 'small', 'No trades in the last 10 minutes.'));
+      // No figure is not always "no trades": when a tape could not be read, that is what is said. (r.flow is missing on an answer from an older build of the app's server, which is read as before.)
+      if (r.flow === 'unavailable') a.appendChild(el('div', 'small', 'The trades for this one could not be read just now' + (r.cut ? ' (only the last ' + (r.cut < 90 ? r.cut + ' seconds' : Math.round(r.cut / 60) + ' minutes') + ' of both sides)' : '') + ', so there is no figure. This is not "no trades".'));
+      else if (!r.f || !(r.f.a + r.f.b)) a.appendChild(el('div', 'small', r.f && r.f.partial ? 'No trades in the last ' + r.f.mins + ' minutes, which is as far back as both sides could be read.' : 'No trades in the last 10 minutes.'));
       else {
         var tot = r.f.a + r.f.b; var pa = Math.round(r.f.a / tot * 100); var w = el('div', 'flow'); var bar = el('div', 'bar'); var fa = el('span', 'fa'); fa.style.width = pa + '%'; bar.appendChild(fa);
         var kv = el('div', 'kv'); kv.style.gridTemplateColumns = '1fr 1fr'; add(kv, el('span', '', A + ' ' + usd(r.f.a) + ' (' + pa + '%)'), el('span', 'num', B + ' ' + usd(r.f.b) + ' (' + (100 - pa) + '%)'));

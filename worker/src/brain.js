@@ -257,10 +257,14 @@ export function manage(sig, q, now, opt) {
   // anyone is bidding. From then on the target can no longer be hit. The trade leaves at the first bid with size behind
   // it inside STOP_WINDOW, or is closed as missed. Before this, a stop reached with no bid was simply forgotten, and a
   // later rally was booked as the target: -20.2c became +10.1c.
-  let stopT = num(sig.stop_t); let stopWhy = sig.stop || null;
-  if (stopT === null && q && inLife) {
+  // The score has its own time (scoreAt), which is not the quote's: the bid can come from Kalshi seconds ago while the
+  // score beside it is the scoreboard's from a minute before. A score read BEFORE the trade was opened is not something
+  // that happened to the trade, and stops nothing. (A 20-point deficit from ten seconds before the entry, paired with
+  // a fresh bid, stopped a trade the minute after it opened.)
+  let stopT = num(sig.stop_t); let stopWhy = sig.stop || null; const scoreAt = q && num(q.scoreAt) !== null ? q.scoreAt : at;
+  if (stopT === null && q && inLife && scoreAt >= sig.t) {
     const why = ctx.maxBehind && num(q.behind) !== null && q.behind >= ctx.maxBehind ? 'behind' : ctx.sets && num(q.sets) !== null && q.sets > ctx.sets ? 'set' : null;
-    if (why) { stopT = Math.min(now, at); stopWhy = why; up.stop_t = stopT; up.stop = why; } // when the score that triggered it was read
+    if (why) { stopT = Math.min(now, at, scoreAt); stopWhy = why; up.stop_t = stopT; up.stop = why; } // when the score that triggered it was read
   }
   if (sell.ok) {
     const bid = sell.bid;

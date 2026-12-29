@@ -551,7 +551,7 @@ async function logger(tag, opts) {
       // a phone that has not yet picked up the new service worker: being handed an alert is the acknowledgement, as before
       await S.post('/rules', { endpoint: phone, id: 'legacy', ticker: tk(30), title: 'Alert 30', op: 'bid>=', price: 0.8 }); S.kalshi[tk(30)] = S.q(0.81, 0.83); await S.run(); await S.post('/ack', { endpoint: phone, ids: [own(l3)[0].id] });
       assert.strictEqual(own(await S.post('/latest', { endpoint: phone })).length, 1); assert.strictEqual(own(await S.post('/latest', { endpoint: phone })).length, 0, 'the old worker is not handed the same alert twice');
-      assert.ok(/await post\('\/ack', \{ endpoint, ids: shown \}\)/.test(sw) && sw.indexOf("post('/ack', { endpoint, ids: shown })") > sw.indexOf('showNotification(n.title'), 'the service worker acknowledges after showing, with the ids it showed');
+      assert.ok(/if \(endpoint && shown\.length\) await ack\(shown\);/.test(sw) && /const res = await post\('\/ack', \{ endpoint, ids \}\);/.test(sw) && sw.indexOf('await ack(shown)') > sw.indexOf('showNotification(n.title'), 'the service worker acknowledges after showing, with the ids it showed'); // marker updated (935881e follow-up): the acknowledgement goes through ack(), which tries up to three times
     } finally { S.done(); }
   });
 
@@ -794,7 +794,7 @@ async function logger(tag, opts) {
       assert.strictEqual(p.shown.filter((x) => x.title === 'Alert 1').length, 1, 'two wake-ups at once: one notification for the alert'); assert.strictEqual(p.shown.length, 2, 'and the other wake-up shows the quiet replace-in-place line'); assert.strictEqual(p.shown.filter((x) => x.tag === 'plain').length, 1);
     } finally { S.done(); }
     S = await logger('t6sw3', { env: { EVERY: '1' } }); ep = 'https://web.push.apple.com/QSw3';
-    try { await arm(S, ep, 1); const p = phoneOf(S, ep, { dropAck: 1 }); await p.wake(); assert.strictEqual(p.shown.length, 1); assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE got IS NOT NULL').get().n, 0, 'shown, but the logger was not told');
+    try { await arm(S, ep, 1); const p = phoneOf(S, ep, { dropAck: 3 }); await p.wake(); assert.strictEqual(p.shown.length, 1); // all three tries of the acknowledgement are lost (935881e follow-up: one lost try is now simply tried again) assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE got IS NOT NULL').get().n, 0, 'shown, but the logger was not told');
       for (let k = 0; k < 10; k++) await S.run(); assert.strictEqual(S.pushes.length, 2, 'so it wakes the phone once more'); await p.wake();
       assert.strictEqual(p.shown.filter((x) => x.title === 'Alert 1').length, 1, 'the alert is not shown a second time'); assert.strictEqual(p.acks.length, 1, 'the acknowledgement is what is repeated'); assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE got IS NOT NULL AND done > 0').get().n, 1);
     } finally { S.done(); }
@@ -1092,13 +1092,13 @@ async function logger(tag, opts) {
       return { shown, acks, store, boot }; };
     const TK = 'KXNBAGAME-26DEC28U5-AAA'; const arm = async (S, ep) => { await S.run(); await S.post('/subscribe', { endpoint: ep }); await S.post('/rules', { endpoint: ep, id: 'a1', ticker: TK, title: 'Alert 1', op: 'bid>=', price: 0.8 }); S.kalshi[TK] = S.q(0.81, 0.83); await S.run(0); };
     let S = await logger('u5a', { env: { EVERY: '1' } }); let ep = 'https://web.push.apple.com/QU5a';
-    try { await arm(S, ep); const d = device(S, ep, { dropAck: 1 }); await d.boot()(); assert.strictEqual(d.shown.length, 1); assert.ok(/"r:/.test(d.store['/shown'] || ''), 'what was shown is kept where a restart cannot lose it');
+    try { await arm(S, ep); const d = device(S, ep, { dropAck: 3 }); await d.boot()(); assert.strictEqual(d.shown.length, 1); assert.ok(/"r:/.test(d.store['/shown'] || ''), 'what was shown is kept where a restart cannot lose it');
       S.clock += 600000; await S.run(0); assert.strictEqual(S.pushes.length, 2); await d.boot()(); // ten minutes on, a brand-new worker
       assert.strictEqual(d.shown.filter((x) => x.title === 'Alert 1').length, 1, 'the alert is not put on the screen again'); assert.strictEqual(d.acks.length, 1, 'the acknowledgement is sent again instead'); assert.strictEqual(S.db.prepare('SELECT COUNT(*) n FROM jobs WHERE got IS NOT NULL').get().n, 1);
     } finally { S.done(); }
     // a browser with no such storage: the logger's own mark keeps the repeat quiet
     S = await logger('u5b', { env: { EVERY: '1' } }); ep = 'https://web.push.apple.com/QU5b';
-    try { await arm(S, ep); const d = device(S, ep, { dropAck: 1, noStore: true }); await d.boot()(); S.clock += 600000; await S.run(0); await d.boot()();
+    try { await arm(S, ep); const d = device(S, ep, { dropAck: 3, noStore: true }); await d.boot()(); S.clock += 600000; await S.run(0); await d.boot()();
       const p1 = d.shown.filter((x) => x.title === 'Alert 1'); assert.strictEqual(p1.length, 2); assert.deepStrictEqual(p1.map((x) => x.renotify), [true, false], 'offered a second time, it does not buzz a second time');
     } finally { S.done(); }
     // an error page that happens to be JSON
@@ -1152,7 +1152,7 @@ async function logger(tag, opts) {
     assert.strictEqual(Core.QUOTE_MAX_MS, 90000);
     assert.strictEqual((jsApp.match(/saleOf\(x, /g) || []).length >= 3, true, 'the matchup page, the Positions card and the tap all use it');
     assert.ok(/at: pm && Core\.stampMs\(pm\.at\) !== null \? Math\.min\(at \|\| Date\.now\(\), Core\.stampMs\(pm\.at\)\) : at, why: pm && pm\.shut \? 'shut'/.test(jsApp), 'the matchup page uses Polymarket\'s own time and book state');
-    assert.ok(/if \(sale\.depth === 'unknown'\) \{ line\('verdict', 'the bid is ' \+ cents\(bid\) \+ ', but Kalshi has not said how many contracts it covers\./.test(jsApp) && /That is an estimate, not a price for the whole position\./.test(jsApp), 'an unverified amount is labelled as an estimate');
+    assert.ok(/if \(sale\.depth === 'unknown'\) \{ line\('verdict', 'the bid is ' \+ ex\(bid\) \+ ', but Kalshi has not said how many contracts it covers\./.test(jsApp) && /That is an estimate, not a price for the whole position\./.test(jsApp), 'an unverified amount is labelled as an estimate'); // marker updated (935881e follow-up): the bid on this line is shown exactly (ex), to a tenth of a cent when it is not a whole cent
     assert.ok(/var q2 = sellQuote\(x\); var s2 = saleOf\(x, q2\); var ok2 = s2\.firm && has\(s2\.bid\) && Math\.abs\(s2\.bid - bid\) < 1e-9 && \(q2\.cond \|\| null\) === \(sq\.cond \|\| null\);/.test(jsApp) && /if \(!ok2\) \{ renderJournal\(true, true\);/.test(jsApp), 'a one-tap sale is judged again at the tap');
     assert.ok(/if \(cur\.d && cur\.d\.event === d\.event\) d = cur\.d;[\s\S]{0,500}?var pend = !!st\.pend; var ref = pend && st\.base \? st\.base : st\.ack;\s+var was = ref \? \{ price: ref\.price, qty: ref\.qty, target: ref\.target, k: sideK\(\) \? st\.tk : null \} : \{ price: st\.price, qty: st\.qty, target: st\.target, k: sideK\(\) \? st\.tk : null \}; fill\(\);/.test(jsApp) && /source: typed \? 'manual' : 'quote'/.test(jsApp) && /i\.addEventListener\('input', function \(\) \{ st\.typed\[key\] = true;/.test(jsApp), 'an untouched sheet is worked out again at Save; typed numbers are kept and marked as typed'); // marker updated: typing is now tracked per box (st.typed), and the behaviour itself is exercised in the W checks below. Updated again (1f3f333 follow-up): "what it was" is read from what the person last saw (st.ack), because the sheet now follows the page. And again (420cb5b follow-up): with a change behind the sheet still owed, it is what they saw before that change (st.base)
     assert.ok(/var third = d\.model\.live \? \[last\(d\[k\]\.name\) \+ ', model estimate'/.test(jsApp) && /var sel = cs\.tk \? Core\.sideOf\(d, cs\.tk\) : null; var k = sel \|\| \(d\.favA \? 'a' : 'b'\);/.test(jsApp) && !/\['Model estimate', pct0\(pick/.test(jsApp), 'the top summary follows the team picked and names it');
