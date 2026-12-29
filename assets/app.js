@@ -1,5 +1,8 @@
 (function () {
   var LIST_MS = 15000, DETAIL_MS = 10000, WHALE_MS = 120000;
+  // The game desk (assets/game.js and assets/desk.js). Loaded before this file; where it is not, the lists and the
+  // market pages work as they did and the desk's own screens are simply absent.
+  var Game = window.CourtGame || null; var Desk = window.CourtDesk || null;
   var $ = function (id) { return document.getElementById(id); };
   var el = function (tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = text; return e; };
   var add = function (p) { for (var i = 1; i < arguments.length; i++) if (arguments[i]) p.appendChild(arguments[i]); return p; };
@@ -25,9 +28,10 @@
   // already arrived is not handed out again as if it were new: the next caller asks again (the server's own few-second
   // cache keeps that cheap).
   var inflight = {};
-  var get = function (url) {
+  var get = function (url, o) { // o.signal: the caller gave up (another game was opened): the request is dropped, not left to finish
     var hit = inflight[url]; if (hit) return hit.p;
     var ctl = typeof AbortController === 'function' ? new AbortController() : null; var timer = ctl ? setTimeout(function () { ctl.abort(); }, 12000) : null;
+    if (ctl && o && o.signal && typeof o.signal.addEventListener === 'function') o.signal.addEventListener('abort', function () { ctl.abort(); });
     var p = fetch(url, { cache: 'no-store', signal: ctl ? ctl.signal : undefined }).then(function (r) { return r.json(); }).then(function (d) { if (d && d.error) throw new Error(d.error); lastOk = Date.now(); if (url.indexOf('/api/sports') === 0) noteTeams(d); return d; });
     var done = function () { if (timer) clearTimeout(timer); }; p.then(done, done);
     var clear = function () { if (inflight[url] && inflight[url].p === p) delete inflight[url]; }; inflight[url] = { p: p }; p.then(clear, clear);
@@ -161,7 +165,7 @@
 
   function say(title, body, go) { // the banner at the top of the screen
     var t = $('toast'); t.replaceChildren(); add(t, el('b', '', title), body ? el('span', '', body) : null); t.dataset.go = go || ''; t.hidden = false;
-    var lv = $('live'); if (lv) lv.textContent = title + (body ? '. ' + body : ''); // announced to a screen reader as well as shown
+    var lv = $('srLive'); if (lv) lv.textContent = title + (body ? '. ' + body : ''); // announced to a screen reader as well as shown. (This used to write to the element called "live", which is also the name of the Live list on Discover: in a browser the first of the two is found, so every banner wiped the list of games in play until the next refresh.)
     clearTimeout(al.hide); al.hide = setTimeout(function () { t.hidden = true; }, go ? 15000 : 4000);
   }
   // This phone's push subscription, or null when phone alerts are off.
@@ -788,7 +792,7 @@
   // ---------- Discover: one list for tennis, NBA and NFL ----------
   // One matchup as a compact row: league and status, both sides, score, and the price to buy each side.
   function matchRow(m, o) {
-    var c = el('a', 'row'); c.href = '#m=' + encodeURIComponent(m.event);
+    var c = el('a', 'row'); c.href = o.href || '#m=' + encodeURIComponent(m.event);
     var top = el('div', 'top'); add(top, el('span', 'lg', o.lg), el('span', 'st' + (o.live ? ' live' : ''), o.st));
     var g = el('div', 'mgrid');
     ['a', 'b'].forEach(function (k, i) {
@@ -803,15 +807,20 @@
       if (old && i === 0) o.oldNote = ageR === null ? 'Prices here have no time on them, so they are not current prices.' : 'Prices are ' + agoMs(ageR) + ' old and could not be refreshed.';
       add(g, nm, o.cells ? o.cells[i] : el('span', 'sets'), px);
     });
-    add(c, top, g, o.ctx || null); if (o.oldNote) c.appendChild(el('div', 'ctx old', o.oldNote)); return c;
+    add(c, top, g, o.chg || null, o.ctx || null); if (o.oldNote) c.appendChild(el('div', 'ctx old', o.oldNote)); return c;
   }
+  // Where a card goes. A game the scoreboard knows opens on the game desk (the game first, its market one tap further);
+  // anything else opens its market page as before. Links to a market (#m=...) keep working and are never rewritten.
+  var deskHref = function (m) { return typeof Desk !== 'undefined' && Desk && m.espnId && (m.league === 'nba' || m.league === 'nfl') ? '#g=' + m.league + ':' + m.espnId : null; };
   function card(m) { // tennis
     var live = m.state !== 'upcoming'; var sets = m.pm && m.pm.live ? m.pm.sets : null; var f = live ? feedFor(m, sets) : null;
     var cells = ['a', 'b'].map(function (k, i) { var x = setCells(sets, i, true); if (f && f.points) x.appendChild(el('b', 'pt', f.points[i])); return x; });
     var ctx = null; var gap = m.call && m.call.live && m.call.bet && m.fair;
     if (gap) { ctx = el('div', 'ctx'); add(ctx, el('b', '', 'Gap '), document.createTextNode(last(m[m.call.side].name) + ' at ' + cents(m.call.price) + ', usual level ' + cents(m.fair[m.call.side]) + ' after a set like this.')); }
     var st = live ? stateText(m) : stateText(m).replace(/^Starts /, '');
-    return wrapCard(matchRow(m, { lg: m.tournament || m.tourLabel || m.tour || 'Tennis', st: st, live: live && m.state !== 'closing', cells: cells, srv: f ? f.server : null, sub: !sets && m.set1 && m.set1.winner ? [m.set1.winner === 'a' ? 'won set 1' : '', m.set1.winner === 'b' ? 'won set 1' : ''] : null, ctx: ctx }), m);
+    var Dk = typeof Desk !== 'undefined' ? Desk : null; // (by name: the cards are also drawn on their own in the checks, without the desk)
+    if (Dk && live && m.state !== 'closing') { var fl = Dk.tennisFlags(m, f); if (fl.length) { ctx = ctx || el('div', 'ctx'); fl.forEach(function (x) { ctx.appendChild(x); }); } } // break point, tie-break, new set: only what the point score itself establishes
+    return wrapCard(matchRow(m, { chg: Dk ? Dk.cardChange(m, 'tennis') : null, lg: m.tournament || m.tourLabel || m.tour || 'Tennis', st: st, live: live && m.state !== 'closing', cells: cells, srv: f ? f.server : null, sub: !sets && m.set1 && m.set1.winner ? [m.set1.winner === 'a' ? 'won set 1' : '', m.set1.winner === 'b' ? 'won set 1' : ''] : null, ctx: ctx }), m);
   }
   function gState(m) {
     if (m.league === 'ufc' && m.state === 'upcoming') return m.nearCertain ? 'Priced as decided, not confirmed' : m.when || 'Upcoming'; // a 97c bid is a price: the bout is over when Kalshi or the scoreboard says so
@@ -829,7 +838,14 @@
     else if (!on && m.book && has(m.book.a)) ctx.appendChild(document.createTextNode(m.book.name + ' fair ' + cents(m.book.a) + ' / ' + cents(m.book.b) + (m.book.text ? ' · ' + m.book.text : '') + ' '));
     var inj = []; ['a', 'b'].forEach(function (k) { ((m.inj && m.inj[k]) || []).forEach(function (i) { inj.push(last(i.name) + ' ' + i.tag.toLowerCase()); }); });
     if (inj.length) ctx.appendChild(el('span', 'inj', inj.slice(0, 3).join(', ')));
-    return wrapCard(matchRow(m, { lg: (m.league === 'nba' ? 'NBA' : m.league === 'ufc' ? 'UFC' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: gState(m), live: m.state === 'live', cells: cells, sub: [m.a.record || '', [m.b.record, m.league === 'ufc' ? null : 'home'].filter(Boolean).join(' · ')], ctx: ctx.childNodes.length ? ctx : null }), m);
+    var Dk = typeof Desk !== 'undefined' ? Desk : null; var hrefOf = typeof deskHref === 'function' ? deskHref : function () { return null; };
+    var sport = m.league; var chg = Dk ? Dk.cardChange(m, sport) : null;
+    if (Dk && m.state === 'live') { var sitEl = Dk.situation(m, sport); if (sitEl) { ctx.replaceChildren(sitEl); if (inj.length) { ctx.appendChild(document.createTextNode(' ')); ctx.appendChild(el('span', 'inj', inj.slice(0, 2).join(', '))); } } var tr = Dk.trend(m, sport); if (tr) { ctx.appendChild(document.createTextNode(' ')); ctx.appendChild(tr); } }
+    if (!m.event) { // on the scoreboard, with no Kalshi market: a game all the same. No price, no alert, nothing to save.
+      ctx.appendChild(el('span', 'nomkt', (ctx.childNodes.length ? ' · ' : '') + 'Not listed on Kalshi'));
+      var plain = el('div', 'cw'); plain.appendChild(matchRow(m, { href: hrefOf(m) || '#', chg: chg, lg: (m.league === 'nba' ? 'NBA' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: m.state === 'final' ? 'Final' : gState(m), live: m.state === 'live', cells: cells, sub: [m.a.record || '', [m.b.record, 'home'].filter(Boolean).join(' · ')], ctx: ctx })); return plain;
+    }
+    return wrapCard(matchRow(m, { href: hrefOf(m), chg: chg, lg: (m.league === 'nba' ? 'NBA' : m.league === 'ufc' ? 'UFC' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: gState(m), live: m.state === 'live', cells: cells, sub: [m.a.record || '', [m.b.record, m.league === 'ufc' ? null : 'home'].filter(Boolean).join(' · ')], ctx: ctx.childNodes.length ? ctx : null }), m);
   }
   function gameGrid(m) { // the larger scoreboard on a game's own page
     var g = el('div', 'players'); var on = m.state !== 'upcoming';
@@ -870,6 +886,11 @@
       if (want(k) && D.src[k]) (D.src[k].games || []).forEach(function (m) {
         rows.push({ m: m, sport: k, live: m.state !== 'upcoming', gap: m.state === 'upcoming' && !!(m.gap && m.gap.edge >= 0.03), t: m.start || 0, text: (m.a.name + ' ' + m.b.name + ' ' + (m.a.full || '') + ' ' + (m.b.full || '') + ' ' + m.a.code + ' ' + m.b.code + ' ' + k).toLowerCase() });
       });
+      // games on the scoreboard that Kalshi does not list (today's and yesterday's): shown for the game, with no price
+      if (typeof Desk !== 'undefined' && Desk && want(k) && D.src[k]) (D.src[k].extra || []).forEach(function (m) { // (asked for by name: these two functions are also run on their own in the checks, without the desk)
+        if (m.state === 'final' && !(D.when === '' && m.start && Date.now() / 1000 - m.start < 30 * 3600)) return;
+        rows.push({ m: m, sport: k, live: m.state === 'live', done: m.state === 'final', gap: false, t: m.start || 0, text: (m.a.name + ' ' + m.b.name + ' ' + (m.a.full || '') + ' ' + (m.b.full || '') + ' ' + m.a.code + ' ' + m.b.code + ' ' + k).toLowerCase() });
+      });
     });
     if (D.q) rows = rows.filter(function (r) { return r.text.indexOf(D.q) >= 0; });
     return rows;
@@ -893,13 +914,29 @@
     };
     var gaps = rows.filter(function (r) { return r.gap; }); var gapsShown = D.when ? gaps.filter(function (r) { return D.when === 'live' ? r.live : !r.live; }) : gaps; // Live and Upcoming filter this list like the others
     $('secGaps').hidden = !gapsShown.length; put('bets', gapsShown, '', 'To win');
-    var live = rows.filter(function (r) { return r.live && !r.gap; }).sort(function (x, y) { return SPORTS.map(function (s) { return s[0]; }).indexOf(x.sport) - SPORTS.map(function (s) { return s[0]; }).indexOf(y.sport) || x.t - y.t; });
-    var up = rows.filter(function (r) { return !r.live && !r.gap; }).sort(function (x, y) { return (x.t || 9e12) - (y.t || 9e12); });
+    // Games in play: every one of them, whether or not it also has a price gap (a gap used to move a game out of this
+    // list). With the desk loaded they are ordered by what matters: saved games first, then games with a confirmed
+    // change (a new leader, a turnover, a team inside the 20, a status change), then the rest, each group by start
+    // time. While someone is touching the list nothing already on it moves.
+    var Dk = typeof Desk !== 'undefined' ? Desk : null; var Gm = typeof Game !== 'undefined' ? Game : null; var hrefOf = typeof deskHref === 'function' ? deskHref : function () { return null; }; var saved = typeof W !== 'undefined' && W ? W : {};
+    var live = rows.filter(function (r) { return r.live && (Dk || !r.gap); });
+    if (Dk && Gm) {
+      var byKey = {}; var meta = live.map(function (r) { var k = Dk.keyOfRow(r.m, r.sport); byKey[k] = r; return { key: k, live: true, pinned: !!(r.m.event && saved[r.m.event]), change: Dk.confirmedChange(r.m, r.sport), start: r.t }; });
+      D.order = Gm.boardOrder(meta, D.order || [], Date.now() - (D.touch || 0) < 4000); live = D.order.map(function (k) { return byKey[k]; }).filter(Boolean);
+    } else live.sort(function (x, y) { return SPORTS.map(function (s) { return s[0]; }).indexOf(x.sport) - SPORTS.map(function (s) { return s[0]; }).indexOf(y.sport) || x.t - y.t; });
+    var up = rows.filter(function (r) { return !r.live && !r.gap && !r.done; }).sort(function (x, y) { return (x.t || 9e12) - (y.t || 9e12); });
+    var done = rows.filter(function (r) { return r.done; }).sort(function (x, y) { return (y.t || 0) - (x.t || 0); }).slice(0, 16); // today's and yesterday's finished games whose market has gone: kept to look back at
+    if (Dk) { var sb = $('dSince'); if (sb) { var bn = Dk.banner(rows.map(function (r) { return { m: r.m, sport: r.sport, href: hrefOf(r.m) || (r.m.event ? '#m=' + encodeURIComponent(r.m.event) : '#') }; }), renderDiscover); sb.replaceChildren(); if (bn) sb.appendChild(bn); sb.hidden = !bn; } }
     // nothing at all for this choice: one message, not one per section
-    var shown = (D.when === 'up' ? [] : live).length + (D.when === 'live' ? [] : up).length + (D.when ? gaps.filter(function (r) { return D.when === 'live' ? r.live : !r.live; }) : gaps).length;
+    var both = Dk && D.when !== 'up' ? gapsShown.filter(function (r) { return r.live; }).length : 0; // a game in play with a price gap is in both lists and is one matchup
+    var shown = (D.when === 'up' ? [] : live).length + (D.when === 'live' ? [] : up).length + (D.when ? 0 : done.length) + gapsShown.length - both;
     var dn = $('dNone'); dn.hidden = shown > 0; if (!shown) dn.textContent = none(D.when === 'live' ? 'live' : D.when === 'up' ? 'upcoming' : 'listed');
     $('secLive').hidden = D.when === 'up' || !shown; $('secUp').hidden = D.when === 'live' || !shown;
     put('live', live, none('live'), 'To win'); put('upcoming', up.slice(0, 80), none('upcoming'), 'To win');
+    if ($('secDone')) { $('secDone').hidden = !!D.when || !done.length; put('done', done, '', 'Final'); }
+    // What is on the screen now, while the page is in front of someone, is what "since you looked" is measured from
+    // next time. A tab refreshing in the background records nothing, and neither does a card below the fold.
+    if (Dk && !document.hidden && !$('discoverView').hidden) { var seenAny = false; [['live', live], ['upcoming', up.slice(0, 80)]].forEach(function (p) { var kids = $(p[0]).children || []; p[1].forEach(function (r, i) { var e = kids[i + 1]; var box = e && typeof e.getBoundingClientRect === 'function' ? e.getBoundingClientRect() : null; if (!e || (box && !(box.bottom > 0 && box.top < (window.innerHeight || 900)))) return; Dk.looked(r.m, r.sport); seenAny = true; }); }); if (seenAny) Dk.lookedDone(); }
     // injury watch, for the leagues on screen
     var w = []; ['nba', 'nfl'].forEach(function (k) { if ((D.sport === 'all' || D.sport === k) && D.src[k]) (D.src[k].watch || []).forEach(function (i) { w.push(Object.assign({ lg: k }, i)); }); });
     w.sort(function (x, y) { return (y.t || 0) - (x.t || 0); }); $('secInj').hidden = D.sport === 'tennis';
@@ -932,7 +969,9 @@
       }).catch(function (e) { D.err[k] = e.message; if (onDiscover()) renderDiscover(); });
     });
   }
-  var onDiscover = function () { return location.hash === '' || location.hash === '#'; };
+  // On a wide screen a game opens beside the list (the list stays, and stays fresh); on a phone it takes the screen.
+  var wide = function () { try { return !!(window.matchMedia && window.matchMedia('(min-width: 1180px)').matches); } catch (e) { return false; } };
+  var onDiscover = function () { return location.hash === '' || location.hash === '#' || (/^#g=/.test(location.hash) && wide()); };
   var leagueOf = function (ev) { return /^KXNBA/.test(ev) ? 'nba' : /^KXNFL/.test(ev) ? 'nfl' : /^KXUFC/.test(ev) ? 'ufc' : null; };
 
   // ---------- NBA and NFL game page ----------
@@ -960,6 +999,7 @@
     if (!d.hasScores) bits.push('No live score feed for this game');
     if (d.league === 'ufc' && d.note) bits.unshift(d.note);
     add(box, el('div', 'small', bits.join(' · ')), venueLinks(d, d.pm ? d.pm.slug : null));
+    if (typeof Desk !== 'undefined' && Desk && d.espnId && (d.league === 'nba' || d.league === 'nfl')) { var gl = el('a', 'ext', 'Game desk: field, plays, who is out ›'); gl.href = '#g=' + d.league + ':' + d.espnId; box.appendChild(gl); }
   }
   function gInj(d) {
     var box = $('gdInj'); box.replaceChildren(); var any = false;
@@ -1616,9 +1656,11 @@
     cur.timers.push(setInterval(function () { if (!document.hidden) loadWhales(); }, WHALE_MS));
   }
   function show(view) {
-    ['discoverView', 'detailView', 'whalesView', 'moneyView', 'watchView', 'positionsView', 'alertsView'].forEach(function (id) { $(id).hidden = id !== view; });
+    var beside = view === 'gameView' && typeof wide === 'function' && wide(); // the list of games stays next to the game that is open
+    ['discoverView', 'detailView', 'whalesView', 'moneyView', 'watchView', 'positionsView', 'alertsView', 'gameView'].forEach(function (id) { var e = $(id); if (e) e.hidden = id !== view && !(beside && id === 'discoverView'); });
+    document.body.classList.toggle('split', beside); if (view !== 'gameView' && typeof Desk !== 'undefined' && Desk) Desk.close();
     document.body.classList.toggle('on-detail', view === 'detailView'); // phones swap the tab bar for the action bar on a matchup
-    var tab = { discoverView: 'tabD', whalesView: 'tabWh', moneyView: 'tabMo', watchView: 'tabWa', positionsView: 'tabP', alertsView: 'tabA' }[view];
+    var tab = { discoverView: 'tabD', gameView: 'tabD', whalesView: 'tabWh', moneyView: 'tabMo', watchView: 'tabWa', positionsView: 'tabP', alertsView: 'tabA' }[view];
     ['tabD', 'tabWa', 'tabP', 'tabA', 'tabWh', 'tabMo'].forEach(function (id) { if (id === tab) $(id).setAttribute('aria-current', 'page'); else $(id).removeAttribute('aria-current'); });
   }
   var place = {}; var lastList = ''; var prevHash;
@@ -1627,13 +1669,20 @@
     wb.timers.forEach(clearInterval); wb.timers = [];
     var h = location.hash === '#' ? '' : location.hash;
     if (h === '#journal') { location.replace('#positions'); return; }
-    if (prevHash !== undefined && !/^#m=/.test(prevHash)) place[prevHash] = window.scrollY;
+    if (prevHash !== undefined && !/^#[mg]=/.test(prevHash)) place[prevHash] = window.scrollY;
     prevHash = h;
-    var m = /^#m=(.+)$/.exec(location.hash);
-    if (!m) lastList = h;
+    var m = /^#m=(.+)$/.exec(location.hash); var gm = /^#g=(.+)$/.exec(location.hash);
+    if (!m && !gm) lastList = h;
     if ($('sheet').hidden === false) closeSheet(); // a sheet belongs to the page it was opened on
     if (m) { var ev = decodeURIComponent(m[1]); var league = leagueOf(ev); if (league) openGame(league, ev); else openDetail(ev); return; }
     leave(); cur = { event: null, srv: null, d: null, timers: [], aiText: null };
+    if (gm && Desk) { // the game desk: #g=<league>:<scoreboard id>
+      show('gameView'); if (!document.body.classList.contains('split')) window.scrollTo(0, 0);
+      Desk.open(decodeURIComponent(gm[1]), { get: get,
+        alertsFor: function (tk) { return R.filter(function (r) { return r.ticker === tk; }).map(function (r) { return { text: (r.fired ? 'reached ' : 'set at ') + pe(r.price) + (r.fired && r.hit ? ', bid ' + pe(r.hit) + ' when it was reached' : '') }; }); },
+        carry: function (tk, ev) { cs.want = tk ? { tk: tk, ev: ev } : null; } }); // the team picked on the desk is the team picked on its market page
+      if (document.body.classList.contains('split')) { drawFilters(); renderDiscover(); loadDiscover(); }
+      badge(); return; }
     var sp = h === '#nba' ? 'nba' : h === '#nfl' ? 'nfl' : h === '#tennis' ? 'tennis' : null; // old links to one sport
     if (sp) { D.sport = sp; try { localStorage.setItem('ce-sport2', sp); } catch (e) {} location.replace('#'); return; }
     if (h === '#whales') { show('whalesView'); openWhales(); badge(); backTo(h); return; }
@@ -1773,10 +1822,12 @@
   }
   function calc(d) {
     var box = $('dCalc');
+    if (cs.want && cs.want.ev === d.event) box.dataset.ev = ''; // arriving from the game desk with a team picked there: start the calculator on it
     if (box.dataset.ev !== d.event || !$('calcSide')) { // also rebuild when the box was cleared by reopening the same match
       box.dataset.ev = d.event; box.replaceChildren();
       if (has(d.pre) && d.pre < 0.5) cs.side = 'b'; else cs.side = 'a';
       if (d.read && d.read.side) cs.side = d.read.side;
+      if (cs.want && cs.want.ev === d.event) { var wk = Core.sideOf(d, cs.want.tk); if (wk) cs.side = wk; } cs.want = null; // arriving from the game desk: the team picked there, found by its own market
       cs.tk = d[cs.side].ticker || null;
       var sides = el('div', 'seg'); sides.id = 'calcSide'; var modes = el('div', 'seg'); modes.id = 'calcMode';
       var f1 = el('label', 'field', 'Budget in dollars, fees included'); var inp = el('input'); inp.type = 'number'; inp.inputMode = 'decimal'; inp.min = '1'; inp.step = '1'; inp.value = String(cs.stake); f1.appendChild(inp);
@@ -2406,6 +2457,7 @@
   document.addEventListener('visibilitychange', function () { if (!document.hidden) loadAlerts(); });
 
   $('back').addEventListener('click', function () { location.hash = lastList || '#'; });
+  if ($('gBack')) $('gBack').addEventListener('click', function () { location.hash = lastList || '#'; });
   $('wBack').addEventListener('click', function () { location.hash = '#'; }); $('mBack').addEventListener('click', function () { location.hash = '#'; });
   $('qIcon').appendChild(icon('discover'));
   $('q').addEventListener('input', function () { D.q = $('q').value.trim().toLowerCase(); renderDiscover(); });
@@ -2446,7 +2498,9 @@
     if (!k || k === 'ce-rules' || k === 'ce-rules-gone') { freshR(); if (location.hash === '#alerts') renderRules(); refreshMarks(); }
     if (!k || k === 'ce-journal') { freshJ(); if (location.hash === '#positions') renderJournal(true, true); else if (cur.d) calcOut(cur.d); }
   });
+  if (Desk) { Desk.visit(); ['pointerdown', 'touchstart', 'keydown', 'wheel'].forEach(function (k) { var dv = $('discoverView'); if (dv) dv.addEventListener(k, function () { D.touch = Date.now(); }, { passive: true }); }); }
   route();
+  if (Desk) document.addEventListener('visibilitychange', function () { if (!document.hidden) Desk.visit(); }); // coming back after a while is a new visit: what was last looked at becomes the baseline
   setInterval(function () { if (document.hidden || cur.event) return; if (onDiscover()) loadDiscover(); else if (location.hash === '#watch') loadWatch(); else if (location.hash === '#positions') posTick(); }, LIST_MS);
   document.addEventListener('visibilitychange', function () { if (document.hidden) return; if (cur.event) loadDetail(); else if (location.hash === '#whales') loadWhaleboard(); else if (onDiscover()) loadDiscover(); else if (location.hash === '#watch') loadWatch(); else if (location.hash === '#positions') posTick(); checkRules(); if (!feed.timer) loadFeed(); });
 })();
