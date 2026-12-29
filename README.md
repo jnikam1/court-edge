@@ -109,7 +109,8 @@ Each of these is a tested state on the page, with the reason shown where the gap
 - **Depth charts, snaps, routes, targets by player, coverages, pressure, time to throw.** Not in these feeds. No replacement is named, and "active" is never read as a full workload.
 - **Win probability by play.** Not in the feed. Key plays are scores, turnovers, missed kicks, fourth-down tries and gains of 20 yards or more, with the count shown ("16 of 34").
 - **Field position, possession and timeouts in the estimate.** `core.winProb` takes the league, a pre-game price, the lead, the period and the clock. Up four with the ball at the other one-yard line and up four defending your own are the same number to it. It is labelled "Score and clock estimate" with that list beside it. Nothing was added to it.
-- **A line's timestamp.** The feed gives none. After kick-off the scoreboard keeps only the closing line, and it is called that.
+- **A line's timestamp, and what a line covers.** The feed gives a number and a book's name: no time, and nothing about overtime, a tie or a game that is not completed. After kick-off the scoreboard keeps only the closing line, and it is called that. No settlement rule is stated anywhere on the desk; the score a regulation-only bet is graded on is shown when the points by period give it, and called not known when they do not.
+- **A contract's rules.** Kalshi's own wording for the winner contract is shown as listed when the market list carries it, and "not read" when it does not. Nothing is worked out from it.
 - **Depth beyond the top of the book.** The board carries one bid, one ask and their sizes. A number of contracts larger than what is showing is reported as partly unknown, never filled at the same price.
 - **All-time records.** The schedules file starts in 1999. Every history figure is labelled with its coverage and none is called all-time.
 - **Basketball possession, fouls, the bonus, who is on the floor.** Not in the scoreboard feed. Possessions are estimated from the box score and called an estimate.
@@ -130,9 +131,9 @@ San Francisco at Kansas City, 27 December 2026 is the acceptance case (`scripts/
 
 | Games in play | Board: upstream requests, cold / warm | Board answer | One game: upstream, cold / warm | Game answer | History: upstream, cold / warm | History answer |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1 | 5 / 0 | 1.0 kB | 4 / 0 | 13.5 kB | 1 / 0 | 5.9 kB |
-| 16 | 5 / 0 | 14.6 kB | 4 / 0 | 13.5 kB | 1 / 0 | 5.9 kB |
-| 32 | 5 / 0 | 29.0 kB | 4 / 0 | 13.5 kB | 1 / 0 | 5.9 kB |
+| 1 | 5 / 0 | 1.0 kB | 4 / 0 | 13.6 kB | 1 / 0 | 6.5 kB |
+| 16 | 5 / 0 | 14.7 kB | 4 / 0 | 13.6 kB | 1 / 0 | 6.5 kB |
+| 32 | 5 / 0 | 29.4 kB | 4 / 0 | 13.6 kB | 1 / 0 | 6.5 kB |
 
 The page makes one request for the board whatever the number of cards, none per card, one to open a game, and none for history until its section is opened. A hidden tab asks for nothing. The board now reads yesterday's scoreboard as well as today's (one more upstream read per league per cold cache; every five minutes unless Kalshi still lists one of yesterday's games). The schedules file is 2.2 MB, read at most every six hours per server instance and only on the history path. The logger's schedule is unchanged. No measurement was made on Vercel or Cloudflare, and no budget or uptime claim is made.
 
@@ -142,6 +143,40 @@ The page makes one request for the board whatever the number of cards, none per 
 - To go back, redeploy the previous commit. The device keys above are then simply unused. Nothing needs to be undone.
 - Mixed versions are tested: the page without the desk's files lists and opens games as before, and the new page with an older server answer (none of the new fields) draws its cards and opens market pages. A link straight to a game against a server from before the desk gets that server's list back instead of a game: the desk says the game could not be loaded and shows nothing, rather than waiting.
 - One marker changed in the page shell: the screen-reader status region is now `id="srLive"`. It shared the id `live` with the list of games in play, so every banner replaced that list until the next refresh.
+
+### What the independent review of 567c0dc changed (December 29, 2026)
+
+An outside review held the merge on three partial areas (G4, G5, G6) and on verification gaps. This is what changed, by finding. The reviewer's own assertions were not available here, so every scenario below was written from the finding and the code; `scripts/followup6-checks.js` and the added checks in `game-checks.js` and `desk-checks.js` all fail on `567c0dc`.
+
+**G5: both sides of a total, and no settlement rule that nobody sent.**
+- The total is a row for the over and a row for the under, each with how it stands and what it needs (`G.totals`). They are not mirror images in play: over is in for good once the total passes the number, under can only be lost before the end. A whole number says what a push is, for both sides. A total can be typed in when the feed has none.
+- The desk used to say a line was "Full game, overtime included" and the contract "Winner of the game, overtime included". Neither came from a feed. Both are gone. In their place: which score the arithmetic used, the score at the end of regulation when the points by period give it (`G.regulation`: every period a number, and the periods adding up to the score, or it is "not known"), and for a game that went to overtime the same line and total graded on the regulation score beside the full one. What a tie pays, and what happens to a game that is postponed, cancelled or suspended, are stated as the book's or the exchange's rule and not known here. A postponed or cancelled game is not graded at all.
+- An exchange strike is shown in both wordings side by side ("more than 3" and "3 or more"), for a margin or a total, with the one result on which they differ.
+- **On the market page, a defect from before this branch:** every Kalshi spread and total contract was labelled "by more than" its strike whatever its type, and a contract at a whole-number strike was priced against the sportsbook's line at the same number and could be flagged as a gap. On a 3-point win the book refunds both sides and the contract pays one. The wording now comes from Kalshi's own `strike_type` (or says the list did not give it), and no comparison is made where the book can push (`sameBet`).
+
+**G4: history frozen at the kick-off.**
+- The schedule archive's date and Eastern clock time are kept as one instant (`G.kickoffET`, summer and winter time from the platform's own zone data). A missing or impossible time is "not known", not midnight.
+- A game counts as history only when it was over before kick-off: it kicked off at least four hours earlier (`G.cutAt`). A game on the same day that kicked off later than that, or has no time, is left out and counted, and the page says so before any figure. With no time for the game itself, nothing else from its day is counted either way.
+- The page sends the scoreboard's kick-off with the request. When archive and scoreboard disagree by more than half an hour (a moved game), the earlier is the cut-off, and the page says there are two start times.
+- The first game of a season says the gap is the off-season and that "coming in" is last season's. A playoff game counts the playoff games already played, gives the regular season on its own, and its season comparison is the whole regular season. A comparison read from another season's file is withheld. An earlier game with no result in the archive yet is listed as missing.
+- **An expectation that changed on purpose:** an existing check treated a game 1,000 seconds earlier on the same day as history. That game was not over. Its made-up times are now five hours apart, and the new rule has its own check.
+
+**G6: four different things about wallets.**
+- The desk shows them as four labelled sections, each with its scope, what it is out of, and its own time: the saved record (profit when the list was built, as a share of the wallets that pass), recent buying and selling (dollars in the scan's window), the net change in shares over that window, and what is held now (`G.walletView`). A scan that has not loaded, is more than ten minutes old, or could not read every wallet says so, and "none" is only claimed when every wallet was read whole. Only alerts the server itself matched to the game are shown for it; one tied to no game is counted and left on the Alerts tab.
+- **Netting defects, fixed in `lib/alerts.js`:** the other outcome of a market held in an amount nobody gave, or a title market held for both teams with a price missing, used to be skipped, and the wallet went out as a clean one-sided position. Such a position now has no lean: the alert is withheld and counted as unread, so the wallet is not taken as read whole either. A title leg with no price was being let in on whichever side its name was. A holding with no average price had its cost counted as $0.
+- The Alerts cards label the three figures, say "known so far" when the holdings were not all read (the card showed the two payouts with nothing to say so), and a sale with shares left and no cost on record says the shares instead of "Under $1".
+
+**Games that are postponed, cancelled, suspended or delayed.** The scoreboard files a postponed game under "finished" and a suspended one under "in play". Read by that alone, a postponed game was "Game over. The market is settling." and a suspended one had a live estimate and was open to every in-play paper-trade rule. One reading (`coarse` in `lib/sports.js`) now gives the board, the market page, the desk and the logger's list the same answer, with the reason (`halt`). No estimate, no comparison and no paper trade is made on such a game, the card says what it is in place of a clock, and "since you looked" says it was stopped rather than that it finished.
+
+**Two tabs.** A tab that had not looked at a game for a while wrote its old picture of it back over what another tab had looked at since, so the next visit listed changes already seen (`G.seenMerge`). Saving or pinning in a tab that had been open a while wrote that tab's old list back and dropped what another tab had saved; both now act on what is stored at the tap, and a save the device does not keep is undone and said.
+
+**Focus.** Redrawing a section used to drop the keyboard's focus to the top of the page, on every score change and on a person's own tap of a filter. The same control gets it back, and text typed but not yet entered is kept.
+
+**Checked, no change:** a lost acknowledgement (the existing "U5 push recovery" check: the alert is not shown twice and the acknowledgement is repeated), a restarted logger, the first covered second of money flow, level games and drawn bouts in an evaluation.
+
+**New in answers, all additive.** Board rows and the logger's list: `halt` (`h` in the compact list). One game: `halt`, `reg`, `market.rules`, `book.scope`. History: `cutoff`, `incomplete`, per team `regular`, `opener`, `restFrom`, `streak.spans`. Wallet alerts: `refMiss`, `seriesUnsure`, `shares` on a grouped alert; `left` and `stake` can be null. Market-page ladders: `kind`, `noFair`. An older page ignores them. An older logger ignores `h` and behaves as it did. `market.rule` and `book.period` are still sent as plain sentences for a page from before this change.
+
+**Still not verified:** anything against a live ESPN, Kalshi or Polymarket answer (including that Kalshi's list carries `rules_primary` and `strike_type` for these contracts: when it does not, the page says "not read" and "the list did not say"); a real phone; Safari; whether a person takes the screen in at a glance.
 
 ### Research that is not in this build
 
@@ -355,9 +390,9 @@ Its push address (the key to its alerts there), its armed alerts and switch-off 
 
 ## Checks
 
-`npm test` runs `scripts/checks.js`, `scripts/review-checks.js`, `scripts/audit-checks.js`, `scripts/followup-checks.js`, `scripts/followup2-checks.js`, `scripts/followup3-checks.js`, `scripts/followup4-checks.js`, `scripts/game-checks.js`, `scripts/desk-checks.js` and `scripts/followup5-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
+`npm test` runs `scripts/checks.js`, `scripts/review-checks.js`, `scripts/audit-checks.js`, `scripts/followup-checks.js`, `scripts/followup2-checks.js`, `scripts/followup3-checks.js`, `scripts/followup4-checks.js`, `scripts/game-checks.js`, `scripts/desk-checks.js`, `scripts/followup5-checks.js` and `scripts/followup6-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
 
-`scripts/browser/desk.js` is the one check that needs a real browser, so it is not part of `npm test` and does not run in the pull-request workflow. With Playwright installed, `node scripts/browser/desk.js [folder-for-screenshots]` starts `scripts/dev.js`, answers every `/api` call itself from the sample game, refuses any request that is not to this machine, and draws the board and the desk at 320, 390 and 1280 CSS pixels, with 22px text at 320 and 390, in dark colours and with reduced motion. It checks sideways scroll, clipped controls, 44px targets, keyboard order and focus under the fixed bars, the one score animation, and each state (before kick-off, in play, final, level in overtime, partial, stale, market gone). It is a Chromium check: it says nothing about Safari on a phone, and nothing about whether a person understands the screen in five seconds.
+`scripts/browser/desk.js` is the one check that needs a real browser, so it is not part of `npm test` and does not run in the pull-request workflow. With Playwright installed, `node scripts/browser/desk.js [folder-for-screenshots]` starts `scripts/dev.js`, answers every `/api` call itself from the sample game, refuses any request that is not to this machine, and draws the board and the desk at 320, 390 and 1280 CSS pixels, with 22px text at 320 and 390, in dark colours, with reduced motion and with forced colours (the system's high-contrast palette). It checks sideways scroll, clipped controls, 44px targets, keyboard order and focus under the fixed bars, focus and typed text when a section is redrawn, text contrast in light, dark and forced colours, names on every field, table, drawing and group, the one score animation, and each state (before kick-off, in play, final, level in overtime, won in overtime, postponed, partial, stale, market gone). `ONLY=w390,w1280` runs just those configurations. It is a Chromium check: it says nothing about Safari on a phone, and nothing about whether a person understands the screen in five seconds.
 
 ## Evidence
 
