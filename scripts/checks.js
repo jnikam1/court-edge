@@ -71,7 +71,9 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
       sl = (await scanOne(w, now - 10800, o)).alerts.filter((x) => x.sell); assert.strictEqual(sl[0].kind, 'switch'); assert.strictEqual(sl[0].to, 'B'); assert.strictEqual(sl[0].bought, 50000);
       trades = [Object.assign({}, sell, { usdc_size: 9000 })]; assert.strictEqual((await scanOne(w, now - 10800, o)).alerts.length, 0, 'a small sale is not news');
       positions = [{ status: 'OPEN', outcome_index: 0, outcome: 'A', current_size: 100000, total_size: 100000, avg_price: 0.6, current_price: 0.62, first_entry_at: now - 600 }];
-      trades = [buy, Object.assign({}, buy, { side: 'SELL', usdc_size: 20000, timestamp: now - 300 })]; assert.strictEqual((await scanOne(w, now - 10800, o)).alerts[0].added, 40000, 'the add is what it bought less what it sold');
+      // (the sale now carries its own share count, a third of the buy at the same price. It used to inherit the buy's 100,000
+      // shares, which made it "sold every share for a third of the money": no shares added at all.)
+      trades = [buy, Object.assign({}, buy, { side: 'SELL', usdc_size: 20000, size: 100000 / 3, timestamp: now - 300 })]; assert.strictEqual((await scanOne(w, now - 10800, o)).alerts[0].added, 40000, 'the add is what it bought less what it sold');
     } finally { global.fetch = realFetch; }
   });
 
@@ -85,7 +87,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
   await check('whale alerts: a buy smaller than what the wallet holds against it is called a hedge', () => {
     const { netExposure } = require('../lib/alerts'); const O = (o) => Object.assign({ status: 'OPEN' }, o);
     // the real case: bought Gen.G in the final while holding more "Gen.G does not win Worlds" and Bilibili
-    const p = O({ condition_id: 'm', outcome: 'Gen.G', outcome_index: 1, opposite_outcome: 'Bilibili Gaming', current_size: 202635, current_price: 0.565 });
+    const p = O({ condition_id: 'm', slug: 'lol-blg-gen-2026-11-14', event_slug: 'lol-blg-gen-2026-11-14', outcome: 'Gen.G', outcome_index: 1, opposite_outcome: 'Bilibili Gaming', current_size: 202635, current_price: 0.565 }); // the match's own address, as every real position carries it: its date is what ties a "Worlds 2026" title to this final
     const book = [p, O({ condition_id: 'm', outcome: 'Bilibili Gaming', outcome_index: 0, current_size: 123653, current_price: 0.435, title: 'LoL: Bilibili Gaming vs Gen.G (BO5)' }),
       O({ condition_id: 'w1', title: 'Will Gen.G win Worlds 2026?', outcome: 'No', current_size: 330104, current_price: 0.435 }), O({ condition_id: 'w1', title: 'Will Gen.G win Worlds 2026?', outcome: 'Yes', current_size: 3288, current_price: 0.565 }),
       O({ condition_id: 'w2', title: 'Will Bilibili Gaming win Worlds 2026?', outcome: 'Yes', current_size: 11338, current_price: 0.4435 }), O({ condition_id: 'w2', title: 'Will Bilibili Gaming win Worlds 2026?', outcome: 'No', current_size: 15880, current_price: 0.5565 }),
@@ -154,10 +156,11 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
   await check('page: a stop needs a real two-sided quote, and a position is valued on its own venue', () => {
     const js = fs.readFileSync(path.join(root, 'assets', 'app.js'), 'utf8'); const line = (re) => { const m = re.exec(js); assert.ok(m, 'not found: ' + re); return m[0]; };
     const has = (x) => x !== null && x !== undefined;
-    const ruleHit = new Function('has', line(/var ruleHit = function \(r, s\) \{.*\};/) + ' return ruleHit;')(has);
+    const Core = require(path.join(root, 'assets', 'core.js')); // the page loads the same file with a script tag
+    const ruleHit = new Function('has', 'Core', line(/var ruleHit = function \(r, s\) \{[\s\S]*?: false\); \};/) + ' return ruleHit;')(has, Core);
     assert.strictEqual(ruleHit({ op: 'bid<=', price: 0.5 }, { bid: 0.48, ask: 0.5 }), true); assert.strictEqual(ruleHit({ op: 'bid<=', price: 0.5 }, { bid: 0, ask: null }), false, 'no asks means no quote');
     assert.strictEqual(ruleHit({ op: 'bid>=', price: 0.8 }, { bid: 0.8, ask: 0.82 }), true); assert.strictEqual(ruleHit({ op: 'ask<=', price: 0.3 }, { bid: 0.2, ask: 0 }), false);
-    const fns = new Function('has', [line(/var takerFee = function \(p, n\) \{.*?\};/), line(/var venueOf = function \(x\) \{.*?\};/), line(/var feeAt = function \(venue, p, n\) \{.*?\};/), line(/function pnlOf\(x\) \{.*\}/)].join('\n') + ' return { feeAt: feeAt, pnlOf: pnlOf, venueOf: venueOf };')(has);
+    const fns = new Function('has', 'Core', [line(/var takerFee = Core\.takerFee;/), line(/var venueOf = function \(x\) \{.*?\};/), line(/var feeAt = function \(venue, p, n, mult\) \{.*?\};/), line(/function pnlOf\(x\) \{.*\}/)].join('\n') + ' return { feeAt: feeAt, pnlOf: pnlOf, venueOf: venueOf };')(has, Core);
     assert.strictEqual(fns.feeAt('kalshi', 0.5, 100), 1.75); assert.strictEqual(fns.feeAt('polymarket', 0.5, 100), 0, 'Kalshi fees are never applied to another venue');
     assert.strictEqual(fns.venueOf({}), 'kalshi', 'positions saved before venues existed are Kalshi');
     const k = { venue: 'kalshi', status: 'sold', qty: 100, exit: 0.8, cost: 100 * 0.5 + 1.75 }; assert.strictEqual(Math.round(fns.pnlOf(k) * 100), Math.round((80 - 1.12 - 51.75) * 100));
@@ -187,16 +190,18 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     assert.strictEqual(B.gameSignals(Object.assign({}, hd, { ab: 0.57, aa: 0.58, bb: 0.42, ba: 0.43 }), null, 0.35, now).filter((x) => x.setup === 'half_dog').length, 0, 'already past 50¢');
     const sig = { setup: 'nba_recovery', t: now, entry: 0.44, target: 0.56, deadline: now + 2400, ctx: { maxBehind: 20 } };
     assert.deepStrictEqual(B.manage(sig, { bid: 0.5, ask: 0.51, behind: 8 }, now + 60), { last: 0.5, hi: 0.5, lo: 0.5 });
-    const hit = B.manage(sig, { bid: 0.57, ask: 0.58, behind: 2 }, now + 600); assert.strictEqual(hit.status, 'target'); assert.strictEqual(hit.exit, 0.56); assert.strictEqual(hit.net, 9.8); // 12¢ less 1.7¢ to get in and 0.4¢ to get out
-    assert.strictEqual(B.manage(sig, { bid: 0.3, ask: 0.31, behind: 21 }, now + 600).status, 'invalid'); assert.strictEqual(B.manage(sig, { bid: 0.4, ask: 0.41, behind: 9 }, now + 2400).status, 'deadline');
+    const hit = B.manage(sig, { bid: 0.57, ask: 0.58, size: 250, behind: 2 }, now + 600); assert.strictEqual(hit.status, 'target');
+    assert.strictEqual(B.manage(sig, { bid: 0.57, ask: 0.58, behind: 2 }, now + 600).status, undefined, 'a bid of unknown size never fills the paper sale'); assert.strictEqual(B.manage(sig, { bid: 0.57, ask: 0.58, size: 0, behind: 2 }, now + 600).status, undefined, 'nor one with nothing behind it'); assert.strictEqual(hit.exit, 0.56); assert.strictEqual(hit.net, 9.8); // 12¢ less 1.7¢ to get in and 0.4¢ to get out
+    assert.strictEqual(B.manage(sig, { bid: 0.3, ask: 0.31, size: 80, behind: 21 }, now + 600).status, 'invalid'); assert.strictEqual(B.manage(sig, { bid: 0.4, ask: 0.41, size: 80, behind: 9 }, now + 2400).status, 'deadline');
+    assert.strictEqual(B.manage(sig, { bid: 0.3, ask: 0.31, behind: 21 }, now + 600).status, undefined, 'a stop is not booked on a bid of unknown size'); assert.strictEqual(B.manage(sig, { bid: 0.4, ask: 0.41, behind: 9 }, now + 2400).status, undefined, 'nor a timed exit');
     // a result is only ever taken from the exchange
     assert.strictEqual(B.manage(Object.assign({}, sig, { target: null, deadline: null }), { bid: 0.98, ask: 0.99, state: 'closing' }, now + 900).status, undefined, 'a 98¢ bid is not a win');
     const won = B.manage(sig, { bid: 0.98, ask: 0.99, result: 'yes' }, now + 900); assert.strictEqual(won.status, 'settled'); assert.strictEqual(won.exit, 1);
     const draw = B.manage(sig, { bid: null, ask: null, result: 'scalar', settle: 0.5 }, now + 900); assert.strictEqual(draw.status, 'settled'); assert.strictEqual(draw.exit, 0.5, 'a draw pays what the exchange says');
     const lost = B.manage(sig, { bid: null, ask: null, result: 'no' }, now + 900); assert.strictEqual(lost.status, 'settled'); assert.strictEqual(lost.exit, 0); assert.ok(lost.net < -44);
     assert.deepStrictEqual(B.manage(sig, null, now + 300), {}, 'a missing quote is waited out');
-    assert.strictEqual(B.manage(Object.assign({ last: 0.95 }, sig), null, now + 3100).status, 'void', 'a last price of 95¢ and no result is thrown out, not booked as a win');
-    assert.deepStrictEqual(B.manage(Object.assign({ last: 0.95 }, sig, { deadline: null }), null, now + 86400), {}, 'a hold-to-result trade stays pending until the exchange answers');
+    const gone = B.manage(Object.assign({ last: 0.95 }, sig), null, now + 3100); assert.strictEqual(gone.status, 'missed', 'a last price of 95¢ and no result is thrown out, not booked as a win'); assert.strictEqual(gone.exit, null); assert.strictEqual(gone.net, null, 'and it carries no result at all');
+    const held = B.manage(Object.assign({ last: 0.95 }, sig, { deadline: null }), null, now + 86400); assert.strictEqual(held.status, undefined, 'a hold-to-result trade stays pending until the exchange answers'); assert.deepStrictEqual(held, { miss: 'm5,m15' }, 'and the samples nobody saw are marked missed');
     const tn = { event: 'T', state: 'set2', live: { a: 0.74, known: true, srv: 'a', at: now - 40 }, pm: { sets: [[6, 3], [1, 0]] }, a: { name: 'A One', ask: 0.63, bid: 0.62 }, b: { name: 'B Two', ask: 0.38, bid: 0.37 } };
     const ts = B.tennisSignals(tn, now); assert.strictEqual(ts.length, 1); assert.strictEqual(ts[0].side, 'a'); assert.strictEqual(ts[0].target, 0.73); assert.strictEqual(B.tennisSignals(Object.assign({}, tn, { state: 'set1' }), now).length, 0);
     assert.strictEqual(B.tennisSignals(Object.assign({}, tn, { live: { a: 0.74, known: false, at: now - 40 } }), now).length, 0, 'server or point score unknown: no entry');
@@ -218,23 +223,25 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     const { flow } = require('../lib/ufc'); const realFetch = global.fetch; const iso = (secsAgo) => new Date(Date.now() - secsAgo * 1000).toISOString();
     const T = (taker, n, yes, secsAgo) => ({ count_fp: String(n), taker_side: taker, yes_price_dollars: String(yes), no_price_dollars: String(Math.round((1 - yes) * 100) / 100), created_time: iso(secsAgo) });
     let tape = { 'F1-AAA': [T('yes', 100, 0.67, 60), T('no', 50, 0.67, 120), T('yes', 1000, 0.60, 1800)], 'F1-BBB': [T('yes', 10, 0.34, 30)] };
-    global.fetch = async (u) => { const t = /ticker=([^&]+)/.exec(String(u)); return { ok: true, status: 200, json: async () => ({ trades: tape[t ? decodeURIComponent(t[1]) : ''] || [] }) }; };
+    // like Kalshi: a full page comes with a cursor for the next, older, one
+    global.fetch = async (u) => { const t = /ticker=([^&]+)/.exec(String(u)); const c = /cursor=(\d+)/.exec(String(u)); const all = tape[t ? decodeURIComponent(t[1]) : ''] || []; const from = c ? Number(c[1]) : 0; const page = all.slice(from, from + 1000);
+      return { ok: true, status: 200, json: async () => ({ trades: page, cursor: from + 1000 < all.length ? String(from + 1000) : '' }) }; };
     try {
       const f = await flow({ a: { ticker: 'F1-AAA' }, b: { ticker: 'F1-BBB' } });
       assert.deepStrictEqual(f.m10, { a: 67, b: 20, n: 3 }, 'Yes on A is A; No on A and Yes on B are B'); assert.deepStrictEqual(f.m60, { a: 667, b: 20, n: 4 }); assert.strictEqual(f.big[0].usd, 600); assert.strictEqual(f.since, null);
-      tape = { 'F2-AAA': Array.from({ length: 1000 }, (x, i) => T('yes', 1, 0.5, i)), 'F2-BBB': [] };
-      const busy = await flow({ a: { ticker: 'F2-AAA' }, b: { ticker: 'F2-BBB' } }); assert.strictEqual(busy.m60, null, 'a full page that only reaches back 17 minutes cannot speak for the hour'); assert.ok(busy.m10.n >= 599 && busy.m10.n <= 602); assert.ok(busy.since >= 998 && busy.since <= 1001); assert.strictEqual(busy.all.a, 500);
+      tape = { 'F2-AAA': Array.from({ length: 5000 }, (x, i) => T('yes', 1, 0.5, i)), 'F2-BBB': [] };
+      const busy = await flow({ a: { ticker: 'F2-AAA' }, b: { ticker: 'F2-BBB' } }); assert.strictEqual(busy.m60, null, 'three full pages that only reach back 50 minutes cannot speak for the hour'); assert.strictEqual(busy.complete, false); assert.ok(busy.m10.n >= 599 && busy.m10.n <= 602); assert.ok(busy.since >= 2998 && busy.since <= 3001); assert.strictEqual(busy.all.a, 1499); // 1499, not 1500 (935881e follow-up): the tape stopped in the second of its oldest trade, the rest of that second may be on the page it did not read, so that second is in no figure
     } finally { global.fetch = realFetch; }
   });
   await check('engine: the UFC money test opens only on a large one-sided ten minutes, once per fighter per phase, both ways', async () => {
     const B = await import(path.join(root, 'worker/src/brain.js')); const now = 3000000;
     const g = { lg: 'ufc', event: 'KXUFCFIGHT-26NOV14GANHOK', card: '26NOV14', state: 'upcoming', an: 'Ciryl Gane', bn: 'Josh Hokit', at: 'T-GAN', bt: 'T-HOK', ab: 0.66, aa: 0.67, bb: 0.33, ba: 0.34, f10: [42000, 9000] };
-    const s = B.flowSignals(g, now); assert.deepStrictEqual(s.map((x) => x.setup), ['ufc_flow', 'ufc_flow_hold']); assert.strictEqual(s[0].name, 'Ciryl Gane'); assert.strictEqual(s[0].entry, 0.67); assert.strictEqual(s[0].deadline, now + 900); assert.strictEqual(s[1].deadline, null); assert.strictEqual(s[0].id, 'ufc_flow|KXUFCFIGHT-26NOV14GANHOK|a|pre');
+    const s = B.flowSignals(g, now); assert.deepStrictEqual(s.map((x) => x.setup), ['ufc_flow', 'ufc_flow_hold']); assert.strictEqual(s[0].name, 'Ciryl Gane'); assert.strictEqual(s[0].entry, 0.67); assert.strictEqual(s[0].deadline, now + 900); assert.strictEqual(s[1].deadline, null); assert.strictEqual(s[0].id, 'ufc_flow|KXUFCFIGHT-26NOV14GANHOK|T-GAN|pre');
     assert.strictEqual(B.flowSignals(Object.assign({}, g, { f10: [39000, 37000] }), now).length, 0, 'an even split is not a signal'); assert.strictEqual(B.flowSignals(Object.assign({}, g, { f10: [4000, 500] }), now).length, 0, 'too little money to mean anything');
     assert.strictEqual(B.flowSignals(Object.assign({}, g, { f10: null }), now).length, 0); assert.strictEqual(B.flowSignals(Object.assign({}, g, { state: 'closing' }), now).length, 0);
-    const live = B.flowSignals(Object.assign({}, g, { state: 'live', period: 2, f10: [5000, 30000] }), now); assert.strictEqual(live[0].name, 'Josh Hokit'); assert.strictEqual(live[0].id, 'ufc_flow|KXUFCFIGHT-26NOV14GANHOK|b|r2'); assert.strictEqual(live[0].entry, 0.34);
+    const live = B.flowSignals(Object.assign({}, g, { state: 'live', period: 2, f10: [5000, 30000] }), now); assert.strictEqual(live[0].name, 'Josh Hokit'); assert.strictEqual(live[0].id, 'ufc_flow|KXUFCFIGHT-26NOV14GANHOK|T-HOK|r2'); assert.strictEqual(live[0].entry, 0.34);
     assert.strictEqual(B.flowSignals(Object.assign({}, g, { aa: 0.95, ab: 0.94 }), now).length, 0, 'nothing to learn at 95¢');
-    assert.strictEqual(B.manage(Object.assign({ last: null }, s[0]), { bid: 0.7, ask: 0.71 }, now + 900).status, 'deadline'); assert.deepStrictEqual(Object.keys(B.manage(Object.assign({ last: 0.7, hi: 0.7, lo: 0.7, m5: 0.7, m15: 0.7 }, s[1]), { bid: 0.7, ask: 0.71 }, now + 5000)), [], 'the held version waits for the result');
+    assert.strictEqual(B.manage(Object.assign({ last: null }, s[0]), { bid: 0.7, ask: 0.71, size: 40 }, now + 900).status, 'deadline'); assert.deepStrictEqual(Object.keys(B.manage(Object.assign({ last: 0.7, hi: 0.7, lo: 0.7, m5: 0.7, m15: 0.7 }, s[1]), { bid: 0.7, ask: 0.71 }, now + 5000)), [], 'the held version waits for the result');
   });
   await check('engine: UFC favourites are bought once at the scheduled start, and the record and two-favourite roll add up', async () => {
     const B = await import(path.join(root, 'worker/src/brain.js')); const now = 2000000;
@@ -244,7 +251,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     assert.strictEqual(B.fightSignals(Object.assign({}, g, { ab: 0.3, aa: 0.31, bb: 0.69, ba: 0.7 }), now)[0].name, 'Josh Hokit', 'the favourite is whoever is priced higher');
     assert.deepStrictEqual(Object.keys(B.manage(Object.assign({ last: null }, s[0]), { bid: 0.98, ask: 0.99, state: 'closing' }, now + 900)).includes('status'), false, 'no result yet: still open');
     const won = B.manage(Object.assign({ last: null }, s[0]), { bid: 0.98, ask: 0.99, result: 'yes' }, now + 900); assert.strictEqual(won.status, 'settled'); assert.strictEqual(won.exit, 1); assert.strictEqual(won.net, Math.round((33 - 7 * 0.67 * 0.33) * 10) / 10);
-    const lost = B.manage(Object.assign({ last: null }, s[0]), null, now + 900); assert.deepStrictEqual(lost, {});
+    const lost = B.manage(Object.assign({ last: null }, s[0]), null, now + 900); assert.deepStrictEqual(lost, { miss: 'm5' }, 'no quote: still open, and the five-minute sample nobody saw is marked missed, not filled in later');
     const R = (card, entry, exit) => ({ setup: 'ufc_fav', status: 'settled', entry, exit, ctx: JSON.stringify({ card }) });
     const st = B.favStats([R('A', 0.8, 1), R('A', 0.7, 1), R('A', 0.55, 0), R('B', 0.85, 1), R('B', 0.75, 0), R('C', 0.9, 1), { setup: 'ufc_fav', status: 'open', entry: 0.6 }]);
     assert.strictEqual(st.fights, 6); assert.strictEqual(st.won, 4); assert.deepStrictEqual(st.buckets.map((b) => [b.n, b.won]), [[1, 0], [0, 0], [2, 1], [3, 3]]);
@@ -260,7 +267,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     global.fetch = async (u) => { const k = Object.keys(feed).find((x) => String(u).indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? feed[k] : {}) }; };
     Date.now = () => clock;
     const run = async (games, alerts) => { feed = { '/api/sports': { games, inj: [], teams: [], feeds: {} }, '/api/alerts': { alerts: alerts || [] }, '/api/scan': { matches: [] } }; let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += 60000; };
-    const g = (state, ab, aa, sa, sb, clockLeft) => [{ lg: 'nfl', event: 'KXNFLGAME-26NOV15NYGDAL', state, a: 'NYG', b: 'DAL', an: 'Giants', bn: 'Cowboys', at: 'KXNFLGAME-26NOV15NYGDAL-NYG', bt: 'KXNFLGAME-26NOV15NYGDAL-DAL', ab, aa, bb: Math.round((1 - aa) * 100) / 100, ba: Math.round((1 - ab) * 100) / 100, sa, sb, period: state === 'upcoming' ? null : 2, clock: clockLeft, book: null }];
+    const g = (state, ab, aa, sa, sb, clockLeft) => [{ lg: 'nfl', event: 'KXNFLGAME-26NOV15NYGDAL', state, a: 'NYG', b: 'DAL', an: 'Giants', bn: 'Cowboys', at: 'KXNFLGAME-26NOV15NYGDAL-NYG', bt: 'KXNFLGAME-26NOV15NYGDAL-DAL', ab, aa, az: 400, bz: 400, bb: Math.round((1 - aa) * 100) / 100, ba: Math.round((1 - ab) * 100) / 100, sa, sb, period: state === 'upcoming' ? null : 2, clock: clockLeft, book: null }];
     const whale = { id: 'w|c|0', whale: 'bigfish', cat: 'NFL', title: 'Giants vs. Cowboys', outcome: 'Giants', added: 60000, paid: 0.6, stake: 60000, cur: 0.62, last: 5 };
     try {
       await run(g('upcoming', 0.45, 0.46, null, null, null));           // Giants 45.5¢ before kick-off: the underdog in a close game
@@ -268,7 +275,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
       await run(g('live', 0.63, 0.64, 14, 3, 540), [whale]);            // crosses 62¢
       const open = db.prepare("SELECT * FROM signals WHERE setup = 'nfl_dog_lead'").all(); assert.strictEqual(open.length, 1); assert.strictEqual(open[0].status, 'open'); assert.strictEqual(open[0].entry, 0.64); assert.strictEqual(open[0].side, 'a');
       assert.strictEqual(db.prepare("SELECT COUNT(*) n FROM signals WHERE setup = 'whale_add' AND status = 'open'").get().n, 1, 'the whale add is tracked too');
-      const note = JSON.parse(db.prepare("SELECT v FROM kv WHERE k = 'notes'").get().v).find((n) => n.kind === 'signal'); assert.ok(note && /Giants 64¢/.test(note.title), 'the phone is told about the setup');
+      const note = db.prepare('SELECT body FROM notes ORDER BY t DESC, id').all().map((r) => JSON.parse(r.body)).find((n) => n.kind === 'signal'); assert.ok(note && /Giants 64¢/.test(note.title), 'the phone is told about the setup');
       await run(g('live', 0.66, 0.67, 14, 3, 480), [Object.assign({}, whale, { cur: 0.66 })]);
       assert.strictEqual(db.prepare("SELECT COUNT(*) n FROM signals WHERE setup = 'nfl_dog_lead'").get().n, 1, 'one trade per game, not one per minute');
       await run(g('live', 0.81, 0.82, 21, 3, 300), [Object.assign({}, whale, { cur: 0.8 })]);
@@ -286,13 +293,18 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     const env = { APP_URL: 'https://app.test', EVERY: '1', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
     const worker = (await import(path.join(root, 'worker/src/index.js') + '?ufc')).default;
     let feed = {}; let result = null; const realFetch = global.fetch; const realNow = Date.now; let clock = 1794700000000;
-    global.fetch = async (u) => { if (String(u).indexOf('kalshi.com') >= 0) return { ok: true, status: 200, json: async () => ({ market: { result } }) }; const k = Object.keys(feed).find((x) => String(u).indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? feed[k] : {}) }; };
+    // over: markets Kalshi itself reports as finished. A bout leaving the list is not enough to call it over (the
+    // logger now asks Kalshi about it by name), so the first bout's two markets are finished here when it leaves.
+    const over = {};
+    // Kalshi answers a single market as { market } and a list of tickers as { markets }; the logger asks for results by list
+    global.fetch = async (u) => { if (String(u).indexOf('kalshi.com') >= 0) { const t = /tickers=([^&]+)/.exec(String(u)); return { ok: true, status: 200, json: async () => (t ? { markets: decodeURIComponent(t[1]).split(',').map((ticker) => { const r = over[ticker] || result; return { ticker, status: r ? 'finalized' : 'active', result: r || '', yes_bid_dollars: '0.0000', yes_ask_dollars: '1.0000', settlement_value_dollars: r === 'yes' ? '1.0000' : '0.0000' }; }) } : { market: { result } }) }; } const k = Object.keys(feed).find((x) => String(u).indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? feed[k] : {}) }; };
     Date.now = () => clock;
     const F = (code, an, bn, ab, start) => ({ lg: 'ufc', card: '26NOV14', event: 'KXUFCFIGHT-26NOV14' + code, state: 'upcoming', start, a: code.slice(0, 3), b: code.slice(3), an, bn, at: 'T-' + code.slice(0, 3), bt: 'T-' + code.slice(3), ab, aa: ab + 0.01, bb: Math.round((0.99 - ab) * 100) / 100, ba: Math.round((1 - ab) * 100) / 100, sa: null, sb: null, period: null, clock: null, book: null });
     const run = async (games) => { feed = { '/api/sports': { games, inj: [], teams: [], feeds: {} }, '/api/alerts': { alerts: [] }, '/api/scan': { matches: [] } }; let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += 60000; };
     const one = F('MILMCK', 'Jim Miller', 'Terrance McKinney', 0.32, 1000); const two = F('GANHOK', 'Ciryl Gane', 'Josh Hokit', 0.66, 2000); const n = () => db.prepare("SELECT COUNT(*) n FROM signals WHERE setup = 'ufc_fav'").get().n;
     try {
       await run([one, two]); await run([one, two]); assert.strictEqual(n(), 0, 'nothing is bought while the card just sits there');
+      over['T-MIL'] = 'no'; over['T-MCK'] = 'yes';
       await run([two]);                                                 // the first bout's market closed: Gane v Hokit is next
       const s = db.prepare("SELECT * FROM signals WHERE setup = 'ufc_fav'").get(); assert.strictEqual(s.name, 'Ciryl Gane'); assert.strictEqual(s.entry, 0.67); assert.strictEqual(s.status, 'open');
       await run([two]); assert.strictEqual(n(), 1, 'bought once');
@@ -317,18 +329,19 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     Date.now = () => clock;
     const run = async (games, alerts, mins) => { feed = { '/api/sports': { games: games || [], inj: [], teams: [], feeds: {} }, '/api/alerts': { alerts: alerts || [] }, '/api/scan': { matches: [] } }; let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += (mins || 1) * 60000; };
     const add = (outcome, cur, last) => ({ id: '0xw|lol-final', grouped: true, whale: 'flipper', w: '0xw', cat: 'Esports', title: 'Final', cond: '0xc0', outcome, other: 'x', added: 60000, paid: cur, stake: 60000, cur, last, lean: 'for', net: { for: 100000, against: 0 } });
-    const nbaG = (sa, sb, aa) => [{ lg: 'nba', event: 'KXNBAGAME-26NOV15SASMEM', state: sa === null ? 'upcoming' : 'live', a: 'SAS', b: 'MEM', an: 'Spurs', bn: 'Grizzlies', at: 'T-SAS', bt: 'T-MEM', ab: aa - 0.01, aa, bb: Math.round((0.99 - aa) * 100) / 100, ba: Math.round((1.01 - aa) * 100) / 100, sa, sb, period: sa === null ? null : 2, clock: 600, book: null }];
+    const nbaG = (sa, sb, aa) => [{ lg: 'nba', event: 'KXNBAGAME-26NOV15SASMEM', state: sa === null ? 'upcoming' : 'live', a: 'SAS', b: 'MEM', an: 'Spurs', bn: 'Grizzlies', at: 'T-SAS', bt: 'T-MEM', ab: aa - 0.01, aa, az: 300, bz: 300, bb: Math.round((0.99 - aa) * 100) / 100, ba: Math.round((1.01 - aa) * 100) / 100, sa, sb, period: sa === null ? null : 2, clock: 600, book: null }];
     try {
       await run(nbaG(null, null, 0.71));                                // start-up minute: nothing is alerted
       await run(nbaG(null, null, 0.71), [add('Gen.G', 0.6, 10)]);       // the whale buys Gen.G at 60¢
       const w0 = db.prepare("SELECT * FROM signals WHERE setup = 'whale_add'").get(); assert.strictEqual(w0.side, 'Gen.G'); assert.strictEqual(JSON.parse(w0.ctx).cond, '0xc0');
       prices = ['0.45', '0.55'];                                        // Gen.G falls to 45¢, and the wallet's card now leads with Bilibili at 55¢
-      await run(nbaG(30, 38, 0.30), [add('Bilibili Gaming', 0.55, 20)], 61); // also: a Spurs recovery trade opens here
+      await run(nbaG(30, 38, 0.30), [add('Bilibili Gaming', 0.55, 20)], 40); // also: a Spurs recovery trade opens here
       const rec = db.prepare("SELECT * FROM signals WHERE setup = 'nba_recovery'").get(); assert.ok(rec && rec.status === 'open', 'the NBA recovery trade is open');
-      await run(nbaG(32, 40, 0.31), [add('Bilibili Gaming', 0.55, 20)]);    // an hour on: the whale add and the NBA trade both reach their deadline
+      await run(nbaG(32, 40, 0.31), [add('Bilibili Gaming', 0.55, 20)], 19);  // forty minutes on: the NBA trade reaches its deadline
+      await run(nbaG(32, 40, 0.31), [add('Bilibili Gaming', 0.55, 20)]);      // an hour after the add: the whale add reaches its own
       const w1 = db.prepare("SELECT * FROM signals WHERE id = ?").get(w0.id); assert.strictEqual(w1.status, 'deadline'); assert.strictEqual(w1.exit, 0.45, 'valued on Gen.G, the side it was opened on'); assert.strictEqual(w1.net, -15);
       const r1 = db.prepare("SELECT * FROM signals WHERE setup = 'nba_recovery'").get(); assert.strictEqual(r1.status, 'deadline');
-      const notes = JSON.parse(db.prepare("SELECT v FROM kv WHERE k = 'notes'").get().v); const out = notes.find((n) => n.id === 'x-' + r1.id); assert.ok(out && /time is up/.test(out.title), 'the timed exit reaches the phone');
+      const notes = db.prepare('SELECT body FROM notes ORDER BY t DESC, id').all().map((r) => JSON.parse(r.body)); const out = notes.find((n) => n.id === 'x-' + r1.id); assert.ok(out && /time is up/.test(out.title), 'the timed exit reaches the phone');
       assert.strictEqual(JSON.parse(db.prepare("SELECT v FROM kv WHERE k = 'last'").get().v).brainError, undefined);
     } finally { global.fetch = realFetch; Date.now = realNow; }
   });
@@ -371,7 +384,7 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     Date.now = () => clock;
     const run = async (alerts) => { feed = { '/api/sports': { games: [], inj: [], teams: [], feeds: {} }, '/api/alerts': { alerts }, '/api/scan': { matches: [] } }; let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += 60000; };
     const A = (stake, last) => ({ id: '0xbtb|nfl-min-gb', grouped: true, whale: 'BreakTheBank', w: '0xbtb', cat: 'NFL', title: 'Vikings vs. Packers', cond: '0xc1', outcome: 'Vikings', other: 'Packers', added: stake, paid: 0.43, stake, cur: 0.43, last, lean: 'for', net: { for: stake * 2, against: 0 } });
-    const sentNotes = () => JSON.parse(db.prepare("SELECT v FROM kv WHERE k = 'notes'").get().v).filter((n) => n.kind === 'whale').length;
+    const sentNotes = () => db.prepare('SELECT body FROM notes ORDER BY t DESC, id').all().map((r) => JSON.parse(r.body)).filter((n) => n.kind === 'whale').length;
     try {
       await run([]); await run([A(112000, 100)]); assert.strictEqual(sentNotes(), 1, 'the first buy is announced');
       for (let i = 1; i <= 10; i++) await run([A(112000 + i * 2000, 100 + i)]);   // ten small top-ups, each with a newer timestamp
@@ -391,33 +404,14 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
   // the logger, with its database and the push services faked
   await check('logger: tests and price alerts reach one signed-up phone only, and sign-ups must be real push addresses', async () => {
     const mod = await import(path.join(root, 'worker/src/index.js')); const worker = mod.default;
-    const kv = new Map(); const subs = new Map(); const rules = new Map(); const sent = []; let quote = { bid: '0.6000', ask: '0.6200', status: 'active' };
-    const stmt = (sql, args) => ({
-      bind: (...a) => stmt(sql, a),
-      first: async () => {
-        if (/FROM kv WHERE k/.test(sql)) return kv.has(args[0]) ? { v: kv.get(args[0]) } : null;
-        if (/SELECT 1 x FROM subs/.test(sql)) return subs.has(args[0]) ? { x: 1 } : null;
-        if (/SELECT tested FROM subs/.test(sql)) return subs.has(args[0]) ? { tested: subs.get(args[0]).tested || null } : null;
-        if (/COUNT\(\*\) n FROM subs/.test(sql)) return { n: subs.size };
-        if (/COUNT\(\*\) n FROM rules/.test(sql)) return { n: [...rules.values()].filter((r) => r.endpoint === args[0] && r.fired === null).length };
-        return { n: 0, t: null };
-      },
-      run: async () => {
-        if (/INSERT INTO kv/.test(sql)) kv.set(args[0], args[1]);
-        else if (/INSERT INTO subs/.test(sql)) subs.set(args[0], subs.get(args[0]) || {});
-        else if (/UPDATE subs SET tested/.test(sql)) subs.get(args[1]).tested = args[0];
-        else if (/DELETE FROM subs/.test(sql)) subs.delete(args[0]);
-        else if (/INSERT INTO rules/.test(sql)) rules.set(args[0], { id: args[0], endpoint: args[1], ticker: args[2], title: args[3], op: args[4], price: args[5], url: args[6], created: args[7], fired: null });
-        else if (/UPDATE rules SET fired/.test(sql)) rules.get(args[1]).fired = args[0];
-        else if (/DELETE FROM rules/.test(sql)) rules.delete(args[0]);
-        return {};
-      },
-      all: async () => ({ results: /SELECT endpoint FROM subs/.test(sql) ? [...subs.keys()].map((endpoint) => ({ endpoint })) : /FROM rules WHERE fired IS NULL/.test(sql) ? [...rules.values()].filter((r) => r.fired === null) : /FROM rules WHERE endpoint/.test(sql) ? [...rules.values()].filter((r) => r.endpoint === args[0]) : [] }),
-    });
-    const env = { APP_URL: 'https://app.example', EVERY: '1', DB: { prepare: (sql) => stmt(sql, []), batch: async () => [] } };
+    let sqlite; try { sqlite = require('node:sqlite'); } catch (e) { return; }
+    const db = new sqlite.DatabaseSync(':memory:'); const sent = []; let quote = { bid: '0.6000', ask: '0.6200', status: 'active' };
+    const st = (sql, args) => ({ bind: (...a) => st(sql, a), first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
+    const env = { APP_URL: 'https://app.example', EVERY: '1', DB: { prepare: (sql) => st(sql, []), batch: async (list) => { db.exec('BEGIN'); try { const out = list.map((x) => x.go()); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } } } };
+    const subs = { get size() { try { return db.prepare('SELECT COUNT(*) n FROM subs').get().n; } catch (e) { return 0; } } };
     const realFetch = global.fetch; global.fetch = async (url) => {
       const u = String(url);
-      if (u.includes('kalshi.com')) return { status: 200, ok: true, json: async () => ({ markets: [{ ticker: 'KXNBAGAME-26NOV13NYKIND-NYK', yes_bid_dollars: quote.bid, yes_ask_dollars: quote.ask, status: quote.status }] }) };
+      if (u.includes('kalshi.com')) return { status: 200, ok: true, json: async () => ({ markets: [{ ticker: 'KXNBAGAME-26NOV13NYKIND-NYK', yes_bid_dollars: quote.bid, yes_ask_dollars: quote.ask, yes_bid_size_fp: quote.size === undefined ? '250.00' : quote.size, status: quote.status }] }) };
       if (u.startsWith('https://app.example')) return { status: 200, ok: true, json: async () => ({}) };
       sent.push(u); return { status: 201, ok: true, json: async () => ({}) };
     };

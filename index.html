@@ -81,6 +81,7 @@
     <div class="status" id="dStatus">Loading…</div>
   </header>
   <section><div class="card" id="dHead"></div></section>
+  <section><div class="card" id="dQuote"></div></section>
   <section><div class="card" id="dChart"></div></section>
   <div class="dtabs" id="dTabs" role="group" aria-label="Match sections"></div>
   <section data-tab="overview"><h2>Read</h2><div id="dRead"></div></section>
@@ -116,24 +117,26 @@
 </main>
 
 <main id="alertsView" hidden>
-  <header><h1>Alerts</h1><div class="status">Trade setups, price levels you set, big whale adds and key injury changes.</div></header>
-  <section><h2>Trade setups</h2><div class="status">Rules that watch every live game and open a paper trade when they fire. The record below is what those paper trades did, per contract, after fees.</div><div class="list" id="sigBox"><div class="empty">Loading the record…</div></div></section>
+  <header><h1>Alerts</h1><div class="status">Your own price alerts first, then news, then research. Research is the app's own testing, on paper.</div></header>
   <section><h2>Your price alerts</h2><div class="list" id="rList"></div></section>
   <details class="fold" data-k="w-push" open><summary>Alerts on this phone when the app is closed</summary><div class="card" id="pBox"></div></details>
+  <section><h2>News: injury changes</h2><div class="card" id="iList"><span class="small">Loading…</span></div></section>
+  <section><h2>Research: paper trade setups</h2><div class="status">Rules that watch every live game and open a paper trade when they fire. The record below is what those paper trades did, per contract, after fees.</div><div class="list" id="sigBox"><div class="empty">Loading the record…</div></div></section>
   <section>
-    <h2>Big whale adds</h2>
+    <h2>Research: big whale adds</h2>
     <div class="small" style="margin-bottom:8px">Tested on 603 adds like these since August 1: copying each one and holding to the result returned −3.9% after fees. Treat one as a reason to look, not a signal.</div>
     <div class="small" id="aStatus" style="margin-bottom:8px">Checking…</div>
     <div class="seg" style="margin-bottom:12px"><button type="button" id="aSound" aria-pressed="false">Sound on new alert: off</button></div>
     <div class="list" id="aList"></div>
   </section>
-  <section><h2>Injury changes</h2><div class="card" id="iList"><span class="small">Loading…</span></div></section>
 </main>
 
 <button class="toast" id="toast" type="button" hidden></button>
+<div class="sr" id="live" role="status" aria-live="polite"></div>
 <div class="scrim" id="scrim" hidden></div>
-<div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-label="Bet details" hidden><div class="sheet-in" id="sheetIn"></div></div>
+<div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden><div class="sheet-in" id="sheetIn"></div></div>
 
+<script src="/assets/core.js" defer></script>
 <script src="/assets/app.js" defer></script>
 </body>
 </html>

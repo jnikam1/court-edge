@@ -1,1 +1,2 @@
-{ "functions": { "api/*.js": { "maxDuration": 30, "includeFiles": "lib/**" } } }
+{ "functions": { "api/*.js": { "maxDuration": 30, "includeFiles": "{lib/**,assets/core.js}" } },
+  "git": { "deploymentEnabled": { "claude/*": false } } }

@@ -33,7 +33,7 @@ module.exports = (req, res) => send(res, 45, async () => {
       }),
     });
     const j = await r.json();
-    if (!r.ok) return { error: 'Claude API ' + r.status + ': ' + ((j.error && j.error.message) || 'failed') };
+    if (!r.ok) { try { console.error('write-up service', r.status, j && j.error && j.error.message); } catch (e) { /* no console */ } return { error: 'The write-up service answered ' + r.status + '. Try again later.' }; } // its own message is logged here, not passed on
     return { asOf: new Date().toISOString(), text: (j.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n') };
   });
 });
