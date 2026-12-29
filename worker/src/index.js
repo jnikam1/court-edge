@@ -560,7 +560,7 @@ async function runBrain(env, now, scan, sp, al, newAdds, news, notes) {
   }
   // news analyst: a key player ruled out (back the other side) or cleared (back his side), only when the game is quoted
   for (const n of news) {
-    const g = byEvent.get(n.i.event); if (!g) continue; const mine = g.a === n.i.team ? 'a' : 'b'; const k = n.fade ? (mine === 'a' ? 'b' : 'a') : mine; const ask = k === 'a' ? g.aa : g.ba; if (!(ask > 0.03 && ask < 0.97)) continue;
+    const g = byEvent.get(n.i.event); if (!g || g.h) continue; /* g.h: nothing is opened on a game that is postponed, cancelled, suspended or delayed */ const mine = g.a === n.i.team ? 'a' : 'b'; const k = n.fade ? (mine === 'a' ? 'b' : 'a') : mine; const ask = k === 'a' ? g.aa : g.ba; if (!(ask > 0.03 && ask < 0.97)) continue;
     found.push({ id: 'injury_news|' + n.i.id + '|' + n.i.tag, setup: 'injury_news', lg: g.lg, event: g.event, side: k, name: k === 'a' ? g.an || g.a : g.bn || g.b, ticker: k === 'a' ? g.at : g.bt, title: (g.an || g.a) + ' v ' + (g.bn || g.b), url: '/#m=' + g.event, entry: ask, quote: { bid: k === 'a' ? g.ab : g.bb, ask, askSize: k === 'a' ? g.aq : g.bq }, target: null, deadline: exitBy('injury_news', now), model: null, t: now, ctx: core.feeMult(qn(g.fm)) !== 1 ? { fm: core.feeMult(qn(g.fm)) } : undefined,
       why: n.i.name + ' (' + n.i.teamName + ') ' + (n.fade ? 'is ' + n.i.tag.toLowerCase() : 'is cleared') + '. Tracks where the price is 5, 15 and 20 minutes later.' });
   }

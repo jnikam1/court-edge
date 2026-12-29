@@ -61,6 +61,52 @@ check('G5 totals and exchange thresholds are their own questions', () => {
   eq(G.threshold({ strike: 3, value: 3, strict: false }).yes, true); eq(G.threshold({ strike: 3.5, value: 4 }).yes, true);
   eq([G.threshold({ strike: 7, value: 0 }).least, G.threshold({ strike: 7.5, value: 0 }).least], [8, 8], 'for whole-number margins, over 7 and over 7.5 are the same event');
 });
+check('G5 total, both sides: over and under are graded separately at, one under and one over the number, in play and final, whichever team scored the points', () => {
+  // 47.5: no push. 47 is under, 48 is over.
+  let T = G.totals({ line: 47.5, a: 27, b: 20 }); eq([T.sum, T.overAt, T.underAt, T.pushAt, T.over.state, T.under.state, T.over.need, T.under.room, T.decided], [47, 48, 47, null, 'short', 'covers', 1, 0, false], 'on 47 a 47.5 total is still under, with no room left');
+  T = G.totals({ line: 47.5, a: 28, b: 20 }); eq([T.over.state, T.under.state, T.over.need, T.under.room, T.decided], ['covers', 'short', 0, -1, true], 'one more point and it is over for good: points do not come off');
+  // 47: a push exactly on it. 46 is under, 48 is over.
+  eq([47, 46, 48].map((sum) => { const x = G.totals({ line: 47, a: sum - 20, b: 20 }); return [x.over.state, x.under.state, x.over.need, x.under.room, x.decided]; }),
+    [['push', 'push', 1, -1, false], ['short', 'covers', 2, 0, false], ['covers', 'short', 0, -2, true]], 'on the number in play it is a push as it stands and one point from over; a point under it, one more point is the push');
+  eq(G.totals({ line: 47, a: 27, b: 20, final: true }).decided, true, 'final on the number: a push, and decided');
+  eq([G.totals({ line: 47, a: 26, b: 20, final: true }).under.state, G.totals({ line: 47, a: 26, b: 20, final: true }).over.state], ['covers', 'short']);
+  // the worked sample: SF 6 at KC 10 against 47.5, and the final 9 and 20
+  T = G.totals({ line: 47.5, a: 6, b: 10 }); eq([T.over.state, T.over.by, T.over.need, T.under.state, T.under.by, T.under.room], ['short', 31.5, 32, 'covers', 31.5, 31]);
+  T = G.totals({ line: 47.5, a: 9, b: 20, final: true }); eq([T.over.state, T.over.by, T.under.state, T.under.by], ['short', 18.5, 'covers', 18.5]);
+  // which team has which score does not matter to a total
+  eq(G.totals({ line: 47.5, a: 10, b: 6 }), G.totals({ line: 47.5, a: 6, b: 10 })); eq(G.totals({ line: 44, a: 0, b: 44, final: true }).over.state, 'push');
+  // every over state has the opposite under state, and a push is a push for both
+  for (const line of [40, 40.5, 47, 47.5]) for (let sum = 38; sum <= 50; sum++) { const x = G.totals({ line, a: sum, b: 0, final: true }); const flip = { covers: 'short', short: 'covers', push: 'push' }; eq(x.under.state, flip[x.over.state], line + ' on ' + sum); eq(x.over.by, x.under.by); eq(x.over.state === 'push', sum === line); }
+  // nothing to work from is not zero
+  eq([G.totals({ line: null, a: 1, b: 1 }).why, G.totals({ line: 47, a: null, b: 1 }).why, G.totals({ line: -1, a: 1, b: 1 }).why, G.totals({ line: 47, a: -3, b: 1 }).why], ['line', 'score', 'range', 'range']);
+});
+check('G5 regulation: the score a regulation-only bet is graded on comes from the periods, or is not known. Overtime, a level regulation, periods that do not add up, the teams either way round', () => {
+  const ot = { lines: { a: [3, 3, 7, 7, 3], b: [7, 3, 3, 7, 0] }, a: 23, b: 20, final: true };
+  eq(G.regulation(ot), { ok: true, a: 20, b: 20, periods: 4, overtime: true, level: true }, 'won 23 to 20 in overtime: level at 20 after four quarters');
+  eq(G.regulation({ lines: { a: ot.lines.b, b: ot.lines.a }, a: 20, b: 23, final: true }), { ok: true, a: 20, b: 20, periods: 4, overtime: true, level: true }, 'the same game with the teams listed the other way');
+  eq(G.regulation({ lines: { a: [3, 3, 3, 0], b: [7, 3, 3, 7] }, a: 9, b: 20, final: true }), { ok: true, a: 9, b: 20, periods: 4, overtime: false, level: false }, 'no overtime: regulation is the final');
+  eq(G.regulation({ lines: { a: [3, 3, 7, 7, 0], b: [7, 3, 3, 7, 0] }, a: 20, b: 20, final: true }).level, true, 'a game that ended level after overtime');
+  // during overtime: regulation is over, the game is not
+  eq(G.regulation({ lines: { a: [3, 3, 7, 7, 0], b: [7, 3, 3, 7, 0] }, a: 20, b: 20, period: 5 }), { ok: true, a: 20, b: 20, periods: 4, overtime: true, level: true });
+  // not known, each for its own reason, and never a guess
+  eq(G.regulation({ lines: { a: [3, 3], b: [7, 3] }, a: 6, b: 10, period: 2 }).why, 'not-over');
+  eq(G.regulation({ a: 23, b: 20, final: true }).why, 'no-periods'); eq(G.regulation({ lines: { a: [3, 3, 7], b: [7, 3, 3] }, a: 13, b: 13, final: true }).why, 'short');
+  eq(G.regulation({ lines: { a: [3, 3, 7, 7, 3], b: [7, 3, 3, 7, 0] }, a: 26, b: 20, final: true }).why, 'mismatch', 'the periods add up to 23 and the score says 26: one of them is wrong, so neither is used');
+  eq(G.regulation({ lines: { a: [3, null, 7, 7], b: [7, 3, 3, 7] }, a: 17, b: 20, final: true }).why, 'unreadable', 'a missing period is not a period with no points');
+  eq(G.regulation({ lines: { a: [3, 3, 7, 7], b: [7, 3, 3] }, a: 20, b: 13, final: true }).why, 'unreadable');
+  // a bet that does not count overtime, graded on the regulation score: the full score gives a different answer
+  const r = G.regulation(ot); eq([G.cover({ line: -1.5, score: 23, opp: 20 }).state, G.cover({ line: -1.5, score: r.a, opp: r.b }).state], ['covers', 'short']);
+  eq([G.totals({ line: 41.5, a: 23, b: 20, final: true }).over.state, G.totals({ line: 41.5, a: r.a, b: r.b, final: true }).over.state], ['covers', 'short']);
+});
+check('G5 exchange strike, both wordings: strict and inclusive differ only exactly on the strike, for a margin and for a total, ahead, level and behind', () => {
+  let B = G.thresholds({ strike: 3, value: 3 }); eq([B.strict.yes, B.inclusive.yes, B.differ, B.onStrike, B.strict.least, B.inclusive.least], [false, true, true, true, 4, 3], 'up exactly 3: "more than 3" is No, "3 or more" is Yes');
+  eq([2, 4].map((v) => { const x = G.thresholds({ strike: 3, value: v }); return [x.strict.yes, x.inclusive.yes, x.differ]; }), [[false, false, false], [true, true, false]], 'either side of the strike the two wordings agree');
+  B = G.thresholds({ strike: 3.5, value: 3 }); eq([B.strict.yes, B.inclusive.yes, B.differ, B.strict.least, B.inclusive.least], [false, false, false, 4, 4], 'a half-point strike: one meaning');
+  eq(G.thresholds({ strike: 3, value: -3 }).strict.yes, false, 'down 3 is not up 3'); eq([G.thresholds({ strike: 0, value: 0 }).strict.yes, G.thresholds({ strike: 0, value: 0 }).inclusive.yes], [false, true], 'a level score against a strike of zero');
+  // a total: 47 points against "more than 47" and "47 or more"
+  B = G.thresholds({ strike: 47, value: 47 }); eq([B.strict.yes, B.inclusive.yes, B.strict.least, B.inclusive.least], [false, true, 48, 47]);
+  eq(G.thresholds({ strike: null, value: 3 }).ok, false); eq(G.thresholds({ strike: 3, value: null }).ok, false);
+});
 check('G5 coherence: the Week 17 BAL at CIN display. A margin band cannot be likelier than the win it is part of', () => {
   // as observed on a public panel on 29 December: game winner 20.8%, "by more than 3" 21.7%
   let c = G.coherent({ win: 0.208, ladder: [{ gt: 3, p: 0.217 }] }); eq([c.ok, c.issues[0].kind], [false, 'subset']);
@@ -279,7 +325,9 @@ check('G4 history: another pair, so nothing is hard-coded. Seattle and New Engla
   const jx = G.index([mk('a', '2001-09-09', 'OAK', 'SD', 20, 20), mk('b', '2002-09-09', 'SD', 'OAK', 10, 13), mk('c', '2024-09-09', 'LV', 'LAC', 10, 22), mk('pre', '2024-08-09', 'LV', 'LAC', 30, 0, { type: 'PRE' }), mk('np', '2024-12-09', 'LAC', 'LV', null, null), mk('cx', '2024-11-09', 'LAC', 'LV', 7, 3, { cancelled: true }), mk('nf', '2024-12-20', 'LAC', 'LV', 14, 3, { final: false }), { id: 'bad', day: 'tomorrow', away: 'LV', home: 'LAC', as: 1, hs: 2 }, mk('self', '2024-01-01', 'LV', 'LV', 1, 2)]);
   const r = G.series(jx, 'LV', 'LAC'); eq([r.n, r.aWins, r.bWins, r.ties], [3, 1, 1, 1], 'Oakland and San Diego are Las Vegas and the Chargers; preseason, unplayed, cancelled, not-final and unreadable rows are out');
   eq(G.form(jx, 'LV', {}).streak, { n: 1, res: 'L', open: false }); eq(G.series(jx, 'LV', 'LAC', { asOf: { day: '2024-09-09' } }).n, 2, 'a game is not part of its own day\'s history');
-  eq(G.series(jx, 'LV', 'LAC', { asOf: { day: '2024-09-09', t: 2000 } }).n, 2); eq(G.series(G.index([mk('m', '2024-09-09', 'LV', 'LAC', 1, 2, { t: 1000 })]), 'LV', 'LAC', { asOf: { day: '2024-09-09', t: 2000 } }).n, 1, 'two games on one day are told apart by their times when both have one');
+  eq(G.series(jx, 'LV', 'LAC', { asOf: { day: '2024-09-09', t: 2000 } }).n, 2); // (The earlier game here used to be 1,000 seconds before the later one. A game that kicked off 17 minutes earlier was
+  // not over, so its result was not history yet: see the same-day check below. Five hours apart, it is.)
+  eq(G.series(G.index([mk('m', '2024-09-09', 'LV', 'LAC', 1, 2, { t: 100000 })]), 'LV', 'LAC', { asOf: { day: '2024-09-09', t: 100000 + 5 * 3600 } }).n, 1, 'two games on one day are told apart by their times when both have one');
   eq(G.series(jx, 'DAL', 'PHI').n, 0); eq(G.series(jx, 'DAL', 'PHI').streak, null);
 });
 
@@ -349,6 +397,38 @@ check('G8 time: a fresh wrapper does not refresh an old observation; repeats and
   eq(G.stamp({ eventAt: -1, complete: 'yes' }), { eventAt: null, publishedAt: null, receivedAt: null, fetchedAt: null, quality: 'unknown', rev: null, complete: null });
   eq(G.accept(null, { eventAt: 5 }), { take: true, why: 'new' }); eq(G.accept({ eventAt: 5 }, { eventAt: 5 }), { take: false, why: 'duplicate' }); eq(G.accept({ eventAt: 5 }, { eventAt: 4 }), { take: false, why: 'late' });
   eq(G.accept({ eventAt: 5, rev: 1 }, { eventAt: 5, rev: 2 }), { take: true, why: 'revision' }); eq(G.accept({ eventAt: 5, rev: 2 }, { eventAt: 9, rev: 1 }), { take: false, why: 'late' }); eq(G.accept({ eventAt: 5 }, {}), { take: false, why: 'undated' });
+});
+
+// ---------------------------------------------------------------- G4: kick-off times and the cut-off (review of 567c0dc)
+check('G4 kick-off: the archive\'s date and Eastern clock time become one instant, in winter and in summer time, and a time that is missing or impossible is not midnight', () => {
+  eq(new Date(G.kickoffET('2026-12-27', '16:25') * 1000).toISOString(), '2026-12-27T21:25:00.000Z', 'the sample game: 4:25 PM Eastern in winter');
+  eq(new Date(G.kickoffET('2026-09-13', '13:00') * 1000).toISOString(), '2026-09-13T17:00:00.000Z', 'September: summer time, four hours from UTC');
+  eq(new Date(G.kickoffET('2023-10-08', '09:30') * 1000).toISOString(), '2023-10-08T13:30:00.000Z', 'a morning game played abroad is still listed in Eastern time');
+  eq(new Date(G.kickoffET('2026-11-01', '13:00') * 1000).toISOString(), '2026-11-01T18:00:00.000Z', 'the day the clocks go back: one o\'clock is already winter time');
+  eq(new Date(G.kickoffET('2027-01-03', '20:20') * 1000).toISOString(), '2027-01-04T01:20:00.000Z', 'a night game is the next day in UTC and the same day on the east coast');
+  eq([G.kickoffET('2026-12-27', ''), G.kickoffET('2026-12-27', null), G.kickoffET('2026-12-27', '25:00'), G.kickoffET('2026-02-31', '13:00'), G.kickoffET('27/12/2026', '13:00'), G.kickoffET('2026-03-08', '02:30'), G.kickoffET(null, '13:00')], [null, null, null, null, null, null, null], 'no time, an hour that does not exist, a day that does not exist, a date in another format, a time the clocks skipped');
+  eq([G.dayET(Date.parse('2027-01-04T01:20:00Z') / 1000), G.dayET(Date.parse('2026-12-27T21:25:00Z') / 1000), G.dayET(null)], ['2027-01-03', '2026-12-27', null], 'the calendar day is the east coast\'s, as the archive dates its games');
+});
+check('G4 cut-off: a game counts as history only when it was over before kick-off. Same day with both times, same day with one time missing, a game still going, later games, and the game itself', () => {
+  const mk = (id, day, time, away, home, as, hs, more) => Object.assign({ id, season: Number(day.slice(0, 4)), type: 'REG', day, t: time ? G.kickoffET(day, time) : null, away, home, as, hs }, more || {});
+  const day = '2026-12-27'; const me = { id: 'late', day, t: G.kickoffET(day, '16:25') };
+  const ix = G.index([mk('early', day, '09:30', 'AAA', 'BBB', 20, 10), mk('one', day, '13:00', 'AAA', 'BBB', 3, 0), mk('same', day, '16:25', 'AAA', 'BBB', 0, 3), mk('night', day, '20:20', 'AAA', 'BBB', 7, 0), mk('notime', day, '', 'AAA', 'BBB', 14, 0),
+    mk('yest', '2026-12-26', '', 'AAA', 'BBB', 1, 0), mk('tomorrow', '2026-12-28', '13:00', 'AAA', 'BBB', 9, 0), mk('late', day, '16:25', 'AAA', 'BBB', 30, 0), mk('old', '2025-12-28', '13:00', 'AAA', 'BBB', 0, 6)]);
+  const c = G.cutAt(ix, me); eq(c.games.map((g) => g.id), ['old', 'yest', 'early'], 'last season, yesterday (no time needed: an earlier day is earlier), and the morning game that was over by 4:25');
+  eq(c.left.map((x) => x.g.id + ':' + x.why).sort(), ['notime:no-time', 'one:running'], 'the one o\'clock game may not have been over at 4:25, and the game with no time cannot be placed: both left out and both counted');
+  const s = G.series(ix, 'AAA', 'BBB', { asOf: me }); eq([s.n, s.aWins, s.bWins, s.left.slice().sort((x, y) => (x.id < y.id ? -1 : 1))], [3, 2, 1, [{ id: 'notime', day, why: 'no-time' }, { id: 'one', day, why: 'running' }]]);
+  eq(G.form(ix, 'AAA', { asOf: me }).left.length, 2); eq(G.form(ix, 'CCC', { asOf: me }).left, [], 'another team is not told about games that are not its own');
+  // exactly four hours earlier is over; a minute less is not
+  const edge = (mins) => G.cutAt(G.index([mk('x', day, '12:00', 'AAA', 'BBB', 1, 0)]), { id: 'me', day, t: G.kickoffET(day, '12:00') + mins * 60 });
+  eq([edge(240).games.length, edge(240).left.length, edge(239).games.length, edge(239).left[0].why, edge(0).games.length, edge(0).left.length, edge(-30).left.length], [1, 0, 0, 'running', 0, 0, 0]);
+  // this game's own kick-off not known: its whole day is unplaceable, and nothing from that day is counted
+  const noT = G.cutAt(ix, { id: 'late', day }); eq(noT.games.map((g) => g.id), ['old', 'yest']); eq(noT.left.length, 5, 'every other game that day, with or without a time of its own');
+  // nothing to place it against at all: nothing is counted
+  eq(G.cutAt(ix, { id: 'late' }).games.length, 0); eq(G.cutAt(ix, null).games.length, 9, 'no cut-off asked for: every game');
+  // a kick-off time alone is enough: its day is worked out on the east coast
+  eq(G.cutAt(ix, { id: 'late', t: me.t }).games.map((g) => g.id), ['old', 'yest', 'early']);
+  // a night game after midnight UTC is still that day's game
+  const nightIx = G.index([mk('n1', '2027-01-03', '20:20', 'AAA', 'BBB', 1, 0)]); eq(G.cutAt(nightIx, { id: 'z', day: '2027-01-04', t: G.kickoffET('2027-01-04', '13:00') }).games.length, 1);
 });
 
 for (const r of results) console.log(r);

@@ -115,12 +115,53 @@
     var d = r1(kind === 'over' ? a + b - line : line - (a + b));
     return { ok: true, sum: a + b, margin: d, by: Math.abs(d), state: d > 0 ? 'covers' : d < 0 ? 'short' : 'push', need: kind === 'over' ? Math.floor(line + 1e-9) + 1 - (a + b) : null };
   }
+  // Both sides of one total, as it stands. Over and under are two bets on one number, and they are not mirror images
+  // while the game is on: points do not come off, so over is in for good the moment the total passes the number, and
+  // under can only be lost, never banked, before the end. overAt: the lowest combined score that is over. underAt: the
+  // highest that is under. pushAt: the one combined score that is neither, when the number is whole.
+  // final: the score given is the final one. decided: nothing more in this game can change either side (it is final,
+  // or the total is already over). A corrected score can still change it: that is the scoreboard's business.
+  function totals(o) {
+    var line = num(o && o.line); var a = num(o && o.a); var b = num(o && o.b);
+    if (line === null || a === null || b === null) return { ok: false, why: line === null ? 'line' : 'score' };
+    if (line < 0 || a < 0 || b < 0) return { ok: false, why: 'range' };
+    var sum = a + b; var whole = Math.abs(line - Math.round(line)) < 1e-9; var fin = !!(o && o.final);
+    var overAt = Math.floor(line + 1e-9) + 1; var underAt = whole ? Math.round(line) - 1 : Math.floor(line + 1e-9);
+    var ov = total({ line: line, a: a, b: b, kind: 'over' }); var un = total({ line: line, a: a, b: b, kind: 'under' });
+    return { ok: true, sum: sum, line: line, whole: whole, final: fin, overAt: overAt, underAt: underAt, pushAt: whole ? Math.round(line) : null, decided: fin || sum >= overAt,
+      over: { state: ov.state, by: ov.by, need: Math.max(0, overAt - sum) },   // need: points still to come before it is over
+      under: { state: un.state, by: un.by, room: underAt - sum } };            // room: further points that still leave it under (negative: already lost)
+  }
+  // The score at the end of regulation, from the points by period, when it can be told. lines: { a: [..], b: [..] },
+  // one number a period, visitors and home. reg: how many periods are regulation (4 in the NFL and the NBA).
+  // It is only given when regulation is over (final, or the game is past its last regulation period), every period is
+  // a number, and the periods add up to the score beside them. Anything else is "not known", never a guess: a
+  // regulation-only bet is graded on this score and nothing else here can stand in for it.
+  function regulation(o) {
+    var L = o && o.lines; var reg = num(o && o.reg) || 4; var la = L && Array.isArray(L.a) ? L.a : null; var lb = L && Array.isArray(L.b) ? L.b : null;
+    if (!la || !lb) return { ok: false, why: 'no-periods' };
+    if (la.length !== lb.length || la.some(function (x) { return num(x) === null || x < 0; }) || lb.some(function (x) { return num(x) === null || x < 0; })) return { ok: false, why: 'unreadable' };
+    var over = !!(o && o.final) || (num(o && o.period) !== null && o.period > reg); if (!over) return { ok: false, why: 'not-over' };
+    if (la.length < reg) return { ok: false, why: 'short' };
+    var add = function (x, n) { var s = 0; for (var i = 0; i < n; i++) s += x[i]; return s; };
+    var a = num(o && o.a); var b = num(o && o.b);
+    if (a !== null && b !== null && (add(la, la.length) !== a || add(lb, lb.length) !== b)) return { ok: false, why: 'mismatch' }; // the periods do not add up to the score: one of the two is wrong
+    return { ok: true, a: add(la, reg), b: add(lb, reg), periods: reg, overtime: la.length > reg, level: add(la, reg) === add(lb, reg) };
+  }
   // An exchange contract is a yes/no question with its own wording. "Wins by more than 3" (strict) is No on exactly 3;
   // a sportsbook -3 would have pushed. There is no push here, only the rule as written.
   function threshold(o) {
     var k = num(o && o.strike); var v = num(o && o.value); if (k === null || v === null) return { ok: false, why: k === null ? 'strike' : 'value' };
     var strict = !(o && o.strict === false); var yes = strict ? v > k : v >= k;
     return { ok: true, yes: yes, strict: strict, least: strict ? Math.floor(k + 1e-9) + 1 : Math.ceil(k - 1e-9) };
+  }
+  // The same strike read both ways, because which way a contract reads is in its own wording and is not known here.
+  // They differ only when the value sits exactly on the strike. No is simply "not Yes": there is no third answer in
+  // this arithmetic. A market the exchange voids or settles at a set amount is outside it.
+  function thresholds(o) {
+    var s = threshold({ strike: o && o.strike, value: o && o.value, strict: true }); var i = threshold({ strike: o && o.strike, value: o && o.value, strict: false });
+    if (!s.ok || !i.ok) return { ok: false, why: s.why || i.why };
+    return { ok: true, strict: s, inclusive: i, differ: s.yes !== i.yes, onStrike: Math.abs(num(o.value) - num(o.strike)) < 1e-9 };
   }
   // Do a win chance and a ladder of "wins by more than k" chances fit one distribution of whole-number margins?
   // A subset cannot be more likely than the whole, a higher bar cannot be more likely than a lower one, and two bars
@@ -251,7 +292,7 @@
   function snapshot(g, now) {
     if (!g) return null; var a = num(g.a && g.a.score); var b = num(g.b && g.b.score);
     var st = g.state === 'closing' ? 'final' : g.state || null; // "closing" is a finished game whose market is still open: the same state of the GAME as "final"
-    return { t: now, st: st, a: a, b: b, p: has(g.period) ? g.period : null, lead: a === null || b === null ? null : a > b ? 'a' : b > a ? 'b' : 't',
+    return { t: now, st: st, a: a, b: b, p: has(g.period) ? g.period : null, lead: a === null || b === null ? null : a > b ? 'a' : b > a ? 'b' : 't', h: g.halt || null, // h: postponed, suspended, delayed...: its own kind of change
       px: has(g.px) ? g.px : null, mk: g.mk || null, ids: [str(g.a && g.a.id), str(g.b && g.b.id)], out: g.out ? g.out.slice(0, 12) : null };
   }
   var SEEN_GAP = 90; var SEEN_KEEP = 3 * 86400; var SEEN_MAX = 60; var SEEN_LONG = 6 * 3600;
@@ -274,6 +315,18 @@
     if (!store || !key || !snap || visible === false) return store;
     store.seen[key] = snap; store.last = now; return store;
   }
+  // Two tabs keep this record. Each has its own copy in memory and writes the whole of it, so a tab that last looked
+  // at one game an hour ago wrote its hour-old picture of that game back over what another tab had looked at since:
+  // the next visit then listed changes that had already been seen. Before a copy is written it takes from what is
+  // stored every game the store has looked at MORE RECENTLY, and the later of the two "last looked" times. This tab's
+  // own baseline for the visit (base, at, first) is its own and is left alone.
+  function seenMerge(mine, stored, now) {
+    if (!mine || !mine.seen) return mine; var s = stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : null; if (!s || !s.seen || typeof s.seen !== 'object') return mine;
+    Object.keys(s.seen).forEach(function (k) { var x = s.seen[k]; if (!x || !has(x.t) || x.t > now + 60 || now - x.t > SEEN_KEEP) return; var m = mine.seen[k]; if (!m || !has(m.t) || x.t > m.t) mine.seen[k] = x; });
+    if (has(s.last) && s.last <= now + 60 && (!has(mine.last) || s.last > mine.last)) mine.last = s.last;
+    var keys = Object.keys(mine.seen).sort(function (x, y) { return mine.seen[y].t - mine.seen[x].t; }); keys.slice(SEEN_MAX).forEach(function (k) { delete mine.seen[k]; });
+    return mine;
+  }
   // What changed for one game between the baseline and now. null: nothing to say (first visit, or never looked at).
   function since(store, key, cur, now) {
     if (!store || store.first || !cur) return null; var was = store.base && store.base[key]; if (!was) return null;
@@ -289,7 +342,11 @@
         if (wl !== cur.lead && cur.lead !== null && wl !== null) out.changes.push({ kind: 'lead', was: wl, now: cur.lead });
       }
     } else if ((wa === null || wb === null) && cur.a !== null && cur.b !== null && cur.st !== 'upcoming') out.changes.push({ kind: 'started', now: [cur.a, cur.b] });
-    if (was.st !== cur.st && cur.st) out.changes.push({ kind: 'state', was: was.st, now: cur.st });
+    // A game being stopped, called off or started again is a change in its own right, and it comes before "the state
+    // changed": a game that goes from in play to postponed has not "finished" and has not gone back to "not started".
+    var wh = was.h || null; var ch = cur.h || null;
+    if (wh !== ch) out.changes.push({ kind: 'halt', was: wh, now: ch });
+    else if (was.st !== cur.st && cur.st) out.changes.push({ kind: 'state', was: was.st, now: cur.st });
     if (cur.px !== null && was.px !== null) {
       if (was.mk && cur.mk && was.mk !== cur.mk) out.changes.push({ kind: 'market' }); // another market now: its price is not a move of the old one
       else { var d = Math.round((cur.px - (flip && !was.mk ? 1 - was.px : was.px)) * 1000) / 10; if (Math.abs(d) >= 1) out.changes.push({ kind: 'price', by: d, unit: '¢', was: was.px, now: cur.px }); }
@@ -302,7 +359,7 @@
   }
   // The one change worth the line under the score, in order: a correction, a new leader, the end, points, a status.
   function topChange(s) {
-    if (!s || !s.changes.length) return null; var order = ['identity', 'correction', 'lead', 'state', 'score', 'started', 'status', 'price', 'market'];
+    if (!s || !s.changes.length) return null; var order = ['identity', 'halt', 'correction', 'lead', 'state', 'score', 'started', 'status', 'price', 'market'];
     return s.changes.slice().sort(function (x, y) { return order.indexOf(x.kind) - order.indexOf(y.kind); })[0];
   }
 
@@ -375,12 +432,54 @@
     return { games: games, first: seasons.length ? Math.min.apply(null, seasons) : null, last: seasons.length ? Math.max.apply(null, seasons) : null, n: games.length };
   }
   var resultFor = function (g, T) { var mine = g.home === T ? g.hs : g.as; var theirs = g.home === T ? g.as : g.hs; return mine > theirs ? 'W' : mine < theirs ? 'L' : 'T'; };
-  // Games strictly before a moment. asOf: { day, t, id }: the game being looked at is never part of its own history,
-  // whatever its row says, and neither is anything played on or after its kick-off.
-  function before(ix, asOf) {
-    if (!asOf) return ix.games;
-    return ix.games.filter(function (g) { if (asOf.id && g.id === str(asOf.id)) return false; if (asOf.day && g.day > asOf.day) return false; if (asOf.day && g.day === asOf.day) return has(asOf.t) && has(g.t) ? g.t < asOf.t : false; return true; });
+  // ----- when a game kicked off
+  // The schedule archive gives a date and a clock time, both US Eastern. etOffset: how far Eastern time was from UTC at
+  // a given instant, in seconds (-18000 or -14400), from the platform's own time-zone data; null when it cannot say.
+  function etParts(ms) {
+    try {
+      var f = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      var o = {}; f.formatToParts(new Date(ms)).forEach(function (p) { o[p.type] = p.value; });
+      var y = Number(o.year); var mo = Number(o.month); var d = Number(o.day); var h = Number(o.hour) % 24; var mi = Number(o.minute); var sec = Number(o.second);
+      if (![y, mo, d, h, mi, sec].every(function (x) { return isFinite(x); })) return null;
+      return { y: y, mo: mo, d: d, h: h, mi: mi, s: sec, day: o.year + '-' + o.month + '-' + o.day };
+    } catch (e) { return null; }
   }
+  // Seconds since 1970 for a date ('YYYY-MM-DD') and a clock time ('HH:MM') on the US east coast. Null when either is
+  // missing or is not a real date and time: a kick-off that is not known is not midnight.
+  function kickoffET(day, time) {
+    var md = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str(day)); var mt = /^(\d{1,2}):(\d{2})$/.exec(str(time).trim()); if (!md || !mt) return null;
+    var y = Number(md[1]); var mo = Number(md[2]); var d = Number(md[3]); var h = Number(mt[1]); var mi = Number(mt[2]); if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59) return null;
+    var wall = Date.UTC(y, mo - 1, d, h, mi, 0); if (new Date(wall).getUTCDate() !== d) return null; // 31 February
+    var guess = wall + 5 * 3600000; // right in winter; an hour late in summer, put right below
+    for (var k = 0; k < 2; k++) { var p = etParts(guess); if (!p) return null; var shown = Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi, p.s); guess += wall - shown; }
+    var chk = etParts(guess); if (!chk || chk.day !== md[0] || chk.h !== h || chk.mi !== mi) return null; // a time the clocks skipped
+    return Math.round(guess / 1000);
+  }
+  // The east-coast calendar day of an instant, the way the archive dates its games.
+  function dayET(t) { if (!has(t)) return null; var p = etParts(t * 1000); return p ? p.day : null; }
+
+  // Which games count as "before" one game. asOf: { id, day, t }: the game being looked at is never part of its own
+  // history, whatever its row says. A game is before it when it was OVER before it began:
+  //   both kick-offs known   it kicked off at least GAME_SPAN (four hours) earlier. One that kicked off less than that
+  //                          before may still have been going, so its result was not yet a fact: left out, and counted
+  //                          ("running"). One that kicked off at the same time or later is simply later.
+  //   a kick-off not known   by calendar day: an earlier day is before, a later day is not, and the SAME day cannot
+  //                          be placed either way: left out, and counted ("no-time"). Never guessed.
+  // Returns the games before, and what was left out because its place could not be told (left). A plain list of the
+  // games is what series() and form() go on; the left-out ones are reported beside it so the gap is visible.
+  var GAME_SPAN = 4 * 3600;
+  function cutAt(ix, asOf) {
+    if (!asOf) return { games: ix.games, left: [] };
+    var out = []; var left = []; var id = asOf.id ? str(asOf.id) : null; var t = has(asOf.t) ? asOf.t : null; var day = asOf.day || (t !== null ? dayET(t) : null);
+    ix.games.forEach(function (g) {
+      if (id && g.id === id) return;
+      if (t !== null && has(g.t)) { if (g.t + GAME_SPAN <= t) out.push(g); else if (g.t < t) left.push({ g: g, why: 'running' }); return; }
+      if (!day) { left.push({ g: g, why: 'no-date' }); return; } // nothing to place it against: nothing is counted
+      if (g.day < day) out.push(g); else if (g.day === day) left.push({ g: g, why: 'no-time' });
+    });
+    return { games: out, left: left };
+  }
+  function before(ix, asOf) { return cutAt(ix, asOf).games; }
   function streakOf(list, T) { // list: oldest first
     if (!list.length) return { n: 0, res: null }; var res = resultFor(list[list.length - 1], T); var n = 0;
     for (var i = list.length - 1; i >= 0 && resultFor(list[i], T) === res; i--) n++;
@@ -390,14 +489,16 @@
   // "atB" means played at B's own ground: a neutral site where B was the designated home team does not count.
   function series(ix, A, B, opts) {
     opts = opts || {}; A = club(A); B = club(B); var playoffs = opts.playoffs !== false; var venue = opts.venue || 'any';
-    var list = before(ix, opts.asOf).filter(function (g) {
+    var cut = cutAt(ix, opts.asOf); var mine = function (g) {
       if (!((g.home === A && g.away === B) || (g.home === B && g.away === A))) return false;
       if (!playoffs && g.post) return false;
       if (venue === 'neutral') return g.neutral; if (venue === 'atA') return !g.neutral && g.home === A; if (venue === 'atB') return !g.neutral && g.home === B;
       return true;
-    });
+    };
+    var list = cut.games.filter(mine); var leftOut = cut.left.filter(function (x) { return mine(x.g); });
     var total = list.length; if (has(opts.last) && opts.last > 0) list = list.slice(-opts.last);
-    var out = { a: A, b: B, n: list.length, of: total, aWins: 0, bWins: 0, ties: 0, post: 0, neutral: 0, games: list, venue: venue, playoffs: playoffs, coverage: { first: ix.first, last: ix.last }, allTime: false };
+    var out = { a: A, b: B, n: list.length, of: total, aWins: 0, bWins: 0, ties: 0, post: 0, neutral: 0, games: list, venue: venue, playoffs: playoffs, coverage: { first: ix.first, last: ix.last }, allTime: false,
+      left: leftOut.map(function (x) { return { id: x.g.id, day: x.g.day, why: x.why }; }) }; // meetings that could not be placed before or after kick-off: in no count here
     list.forEach(function (g) { var r = resultFor(g, A); if (r === 'W') out.aWins++; else if (r === 'L') out.bWins++; else out.ties++; if (g.post) out.post++; if (g.neutral) out.neutral++; });
     var st = streakOf(list, A); out.streak = st.n ? { team: st.res === 'W' ? A : st.res === 'L' ? B : null, n: st.n, res: st.res, open: st.open } : null;
     out.lastGame = list.length ? list[list.length - 1] : null; out.years = list.length ? [list[0].season, list[list.length - 1].season] : null;
@@ -406,14 +507,15 @@
   // One team's results. opts: asOf, season, last, where ('home' | 'road'), playoffs.
   function form(ix, T, opts) {
     opts = opts || {}; T = club(T);
-    var list = before(ix, opts.asOf).filter(function (g) {
+    var cut = cutAt(ix, opts.asOf); var mine = function (g) {
       if (g.home !== T && g.away !== T) return false; if (has(opts.season) && g.season !== opts.season) return false;
       if (opts.playoffs === false && g.post) return false;
       if (opts.where === 'home') return !g.neutral && g.home === T; if (opts.where === 'road') return !g.neutral && g.away === T;
       return true;
-    });
+    };
+    var list = cut.games.filter(mine); var leftOut = cut.left.filter(function (x) { return mine(x.g); });
     if (has(opts.last) && opts.last > 0) list = list.slice(-opts.last);
-    var out = { team: T, n: list.length, w: 0, l: 0, t: 0, games: list, coverage: { first: ix.first, last: ix.last } };
+    var out = { team: T, n: list.length, w: 0, l: 0, t: 0, games: list, coverage: { first: ix.first, last: ix.last }, left: leftOut.map(function (x) { return { id: x.g.id, day: x.g.day, why: x.why }; }) };
     list.forEach(function (g) { var r = resultFor(g, T); if (r === 'W') out.w++; else if (r === 'L') out.l++; else out.t++; });
     var st = streakOf(list, T); out.streak = st.n ? st : null; out.lastGame = list.length ? list[list.length - 1] : null;
     return out;
@@ -602,6 +704,37 @@
     var top = Math.max.apply(null, pos); return { ok: true, n: (values || []).length, counted: pos.length, top: top, sum: sum, share: top / sum };
   }
 
+  // The wallet scan for ONE game, as three separate things (the fourth, the saved record, is not in the scan at all):
+  //   flow      dollars bought or sold in the scan's window, net of the other direction on the same outcome;
+  //   change    the net change in shares over the same window: the direction, whatever the dollars say;
+  //   exposure  what the wallet is seen to hold on the game now, both outcomes, with whether that is the whole of it.
+  // Each row keeps them apart, because each answers a different question and one is easily read as another. A wallet
+  // whose position could not be read whole never gets a direction here: it gets "not read" or "known so far".
+  // o.scan: the /api/alerts answer, or null when it has not loaded. o.event: this game's Kalshi event. o.cat: the
+  // scan's name for the sport ('NFL'). o.now: seconds. Nothing in the scan is tied to this game by name or by guess:
+  // only alerts the server itself matched to this event (a.ref.event) are this game's.
+  var WALLET_STALE = 600; // seconds: the scan is run every five minutes, so past ten it has missed one
+  function walletView(o) {
+    var sc = o && o.scan; if (!sc || !Array.isArray(sc.alerts) || sc.off) return { ok: false, why: sc && sc.off ? 'off' : 'not-loaded' }; // off: an answer that says there is no scan behind it
+    var now = num(o.now); var at = sc.asOf ? Date.parse(sc.asOf) / 1000 : NaN; var age = now !== null && isFinite(at) ? Math.max(0, now - at) : null;
+    var n = function (x) { return num(x) !== null ? x : null; }; var cnt = function (x) { return num(x) !== null && x > 0 ? x : 0; };
+    var cov = { wallets: n(sc.wallets), whole: Array.isArray(sc.ok) ? sc.ok.length : null, failed: cnt(sc.failed), partial: cnt(sc.partial), unread: cnt(sc.unread), withheld: cnt(sc.withheld) };
+    cov.complete = !(cov.failed || cov.partial || cov.unread); // every wallet's window and holdings were read whole this time
+    var mine = []; var unmatched = 0; var ev = o.event || null;
+    sc.alerts.forEach(function (a) { if (!a) return; if (ev && a.ref && a.ref.event === ev) mine.push(a); else if (o.cat && a.cat === o.cat && !(a.ref && a.ref.event)) unmatched++; });
+    var rows = mine.map(function (a) {
+      var maker = a.maker && a.maker.is ? a.maker.kind || 'maker' : null;
+      var flow = a.sell ? { dir: 'sold', usd: n(a.sold), price: n(a.price), outcome: a.outcome || null, kind: a.kind || 'trim', to: a.to || null } : { dir: 'bought', usd: n(a.added), price: n(a.paid), outcome: a.outcome || null, lighter: !!a.quiet };
+      var change = num(a.shares) === null ? null : { shares: a.sell ? -Math.abs(a.shares) : a.shares, outcome: a.outcome || null };
+      var exp;
+      if (a.sell) exp = a.heldShares === null || a.heldShares === undefined ? { read: false, why: 'holdings' } : { read: true, afterSale: true, shares: a.heldShares, dust: !!a.dust, cost: n(a.left), outcome: a.outcome || null };
+      else if (a.net && a.lean !== 'unknown' && num(a.net.for) !== null && num(a.net.against) !== null) exp = { read: true, 'for': a.net['for'], against: a.net.against, lean: a.lean || a.net.lean || null, outcome: a.outcome || null, other: a.other || null, whole: !a.bookPartial, legs: Array.isArray(a.net.legs) ? a.net.legs.length : 0, cost: n(a.stake), price: n(a.cur) };
+      else exp = { read: false, why: a.lean === 'unknown' ? 'legs' : 'holdings' };
+      return { id: a.id, who: a.whale || 'A tracked wallet', maker: maker, at: n(a.last), flow: flow, change: change, exposure: exp };
+    });
+    return { ok: true, at: isFinite(at) ? at : null, age: age, stale: age === null || age > WALLET_STALE, window: n(sc.minutes), floor: { add: n(sc.minAdd), stake: n(sc.minStake) }, coverage: cov, rows: rows, unmatched: unmatched, listed: !!ev };
+  }
+
   // ---------- 15. the other sports, in their own terms ----------
   // What the top of the game says, and what this feed cannot say. Nothing that is not confirmed is filled in.
   function nbaTop(g) {
@@ -647,10 +780,10 @@
 
   return {
     gameKey: gameKey, marketKey: marketKey, resolveSide: resolveSide, stamp: stamp, ageOf: ageOf, accept: accept,
-    parseLine: parseLine, cover: cover, needMargin: needMargin, total: total, threshold: threshold, coherent: coherent,
+    walletView: walletView, WALLET_STALE: WALLET_STALE, kickoffET: kickoffET, dayET: dayET, cutAt: cutAt, GAME_SPAN: GAME_SPAN, parseLine: parseLine, cover: cover, needMargin: needMargin, total: total, totals: totals, regulation: regulation, threshold: threshold, thresholds: thresholds, coherent: coherent,
     scenario: scenario, allowed: allowed, step: step, scenarioStale: scenarioStale,
     field: field, comeback: comeback, kneel: kneel, tier: tier, boardOrder: boardOrder,
-    snapshot: snapshot, seenOpen: seenOpen, seenMark: seenMark, since: since, topChange: topChange, SEEN: { gap: SEEN_GAP, keep: SEEN_KEEP, max: SEEN_MAX, long: SEEN_LONG },
+    snapshot: snapshot, seenOpen: seenOpen, seenMerge: seenMerge, seenMark: seenMark, since: since, topChange: topChange, SEEN: { gap: SEEN_GAP, keep: SEEN_KEEP, max: SEEN_MAX, long: SEEN_LONG },
     okQuote: okQuote, thin: thin, timeline: timeline, around: around,
     club: club, index: index, series: series, form: form,
     unitOf: unitOf, statusKey: statusKey, availRecord: availRecord, availTake: availTake, availability: availability, isOut: isOut, lineupKnown: lineupKnown, STATUS: STATUS,

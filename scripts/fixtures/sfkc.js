@@ -111,28 +111,38 @@ function people(phase) {
 }
 // phase: 'pre' (Friday before the game), 'live' (second quarter, San Francisco second and goal at the two), 'final'.
 // o.flip lists the home team first in the feed's arrays; o.status overrides the status (e.g. 'STATUS_POSTPONED').
-function state(phase) {
-  if (phase === 'pre') return { type: { state: 'pre', completed: false, name: 'STATUS_SCHEDULED', shortDetail: '12/27 - 4:25 PM EST' }, period: 0, clock: 0, a: 0, b: 0 };
-  if (phase === 'live') return { type: { state: 'in', completed: false, name: 'STATUS_IN_PROGRESS', shortDetail: '2:11 - 2nd' }, period: 2, clock: 131, a: 6, b: 10 };
-  return { type: { state: 'post', completed: true, name: 'STATUS_FINAL', shortDetail: 'Final' }, period: 4, clock: 0, a: 9, b: 20 };
+// o.score ({ a, b }), o.period, o.detail and o.lines ({ a: [...], b: [...] }, or null for none) replace the phase's own:
+// a made-up overtime or level finish is built that way. lines: points by period, visitors and home.
+function state(phase, o) {
+  o = o || {};
+  const st = phase === 'pre' ? { type: { state: 'pre', completed: false, name: 'STATUS_SCHEDULED', shortDetail: '12/27 - 4:25 PM EST' }, period: 0, clock: 0, a: 0, b: 0, lines: null }
+    : phase === 'live' ? { type: { state: 'in', completed: false, name: 'STATUS_IN_PROGRESS', shortDetail: '2:11 - 2nd' }, period: 2, clock: 131, a: 6, b: 10, lines: { a: [3, 3], b: [7, 3] } }
+      : { type: { state: 'post', completed: true, name: 'STATUS_FINAL', shortDetail: 'Final' }, period: 4, clock: 0, a: 9, b: 20, lines: { a: [3, 3, 3, 0], b: [7, 3, 3, 7] } };
+  if (o.score) { st.a = o.score.a; st.b = o.score.b; } if (o.period !== undefined) st.period = o.period; if (o.detail) st.type = Object.assign({}, st.type, { shortDetail: o.detail });
+  if (o.lines !== undefined) st.lines = o.lines;
+  // o.espnState: which of the scoreboard's three bins the game is filed under ('pre', 'in', 'post'), when that is not
+  // the phase's own. A postponed game is filed under 'post' and is not completed.
+  if (o.espnState) st.type = Object.assign({}, st.type, { state: o.espnState, completed: false });
+  return st;
 }
 function competitors(st, o) {
-  const c = [{ homeAway: 'home', team: KC, score: String(st.b), records: [{ type: 'total', summary: '9-5' }, { type: 'home', summary: '5-2' }], record: [{ type: 'total', summary: '9-5' }] },
-    { homeAway: 'away', team: SF, score: String(st.a), records: [{ type: 'total', summary: '13-1' }, { type: 'road', summary: '6-1' }], record: [{ type: 'total', summary: '13-1' }] }];
+  const ls = (k) => (st.lines && st.lines[k] ? { linescores: st.lines[k].map((v) => (v === null ? {} : { value: v, displayValue: String(v) })) } : {});
+  const c = [Object.assign({ homeAway: 'home', team: KC, score: String(st.b), records: [{ type: 'total', summary: '9-5' }, { type: 'home', summary: '5-2' }], record: [{ type: 'total', summary: '9-5' }] }, ls('b')),
+    Object.assign({ homeAway: 'away', team: SF, score: String(st.a), records: [{ type: 'total', summary: '13-1' }, { type: 'road', summary: '6-1' }], record: [{ type: 'total', summary: '13-1' }] }, ls('a'))];
   return o && o.flip ? c.reverse() : c;
 }
 const ODDS = { provider: { name: 'DraftKings' }, details: 'SF -1.5', spread: 1.5, overUnder: 47.5, awayTeamOdds: { favorite: true, moneyLine: -125, spreadOdds: -110 }, homeTeamOdds: { favorite: false, moneyLine: 105, spreadOdds: -110 }, overOdds: -110, underOdds: -110 };
 function event(phase, o) {
-  o = o || {}; const st = state(phase); if (o.status) st.type = Object.assign({}, st.type, { name: o.status, description: o.status.replace('STATUS_', '') });
-  const comp = { competitors: competitors(st, o), status: { type: st.type, period: st.period, clock: st.clock }, odds: phase === 'pre' ? [ODDS] : [], venue: { indoor: false } };
+  o = o || {}; const st = state(phase, o); if (o.status) st.type = Object.assign({}, st.type, { name: o.status, description: o.status.replace('STATUS_', '') });
+  const comp = { competitors: competitors(st, o), status: { type: st.type, period: st.period, clock: st.clock }, odds: phase === 'pre' ? [o.odds || ODDS] : [], venue: { indoor: false } }; // o.odds: another sportsbook line in place of the usual one
   if (phase === 'live') comp.situation = Object.assign({ down: 2, distance: 2, yardLine: 98, downDistanceText: '2nd & Goal at KC 2', shortDownDistanceText: '2nd & Goal', possessionText: 'KC 2', isRedZone: true, homeTimeouts: 3, awayTimeouts: 2, possession: SF.id, lastPlay: { id: ID + '1017', type: { text: 'Rush' }, text: 'Run up the middle for 3 yards.' } }, o.situation || {});
   return { id: ID, date: iso(KICK + (o.kickShift || 0)), competitions: [comp], status: comp.status }; // o.kickShift: seconds the feed has moved the start by
 }
 function summary(phase, o) {
-  o = o || {}; const st = state(phase); const played = phase === 'pre' ? [] : drives(phase === 'live' ? 5 : undefined);
+  o = o || {}; const st = state(phase, o); if (o.status) st.type = Object.assign({}, st.type, { name: o.status, description: o.status.replace('STATUS_', '') }); const played = phase === 'pre' ? [] : drives(phase === 'live' ? 5 : undefined);
   if (phase === 'live' && played.length) { const cur = played[played.length - 1]; cur.plays = cur.plays.slice(0, 2); delete cur.result; delete cur.shortDisplayResult; delete cur.displayResult; cur.isScore = false; cur.end = null; }
   const s = { header: { competitions: [{ date: iso(KICK + (o.kickShift || 0)), competitors: competitors(st, o), status: { type: st.type, period: st.period, clock: st.clock }, neutralSite: false }] },
-    injuries: o.noPeople ? undefined : people(phase), pickcenter: [ODDS] };
+    injuries: o.noPeople ? undefined : people(phase), pickcenter: [o.odds || ODDS] };
   if (phase !== 'pre' && !o.noDrives) s.drives = phase === 'live' ? { previous: played.slice(0, -1), current: played[played.length - 1] } : { previous: played };
   if (phase !== 'pre' && !o.noBox) s.boxscore = { teams: [{ team: { id: SF.id, abbreviation: 'SF' }, statistics: BOX[phase].SF }, { team: { id: KC.id, abbreviation: 'KC' }, statistics: BOX[phase].KC }] };
   return s;
@@ -144,7 +154,9 @@ function report() {
 }
 // Kalshi's two markets for the game, and a minute-by-minute price history for the San Francisco one. Prices are made up.
 function markets(o) {
-  o = o || {}; const mk = (code, bid, ask) => ({ ticker: EV + '-' + code, event_ticker: EV, status: 'active', yes_sub_title: code === 'SF' ? 'San Francisco' : 'Kansas City', yes_bid_dollars: String(bid), yes_ask_dollars: String(ask), yes_bid_size_fp: '150', yes_ask_size_fp: '200', last_price_dollars: String(bid), volume_fp: '120000', occurrence_datetime: iso(KICK + 3 * 3600) });
+  o = o || {}; const mk = (code, bid, ask) => ({ ticker: EV + '-' + code, event_ticker: EV, status: 'active', yes_sub_title: code === 'SF' ? 'San Francisco' : 'Kansas City', yes_bid_dollars: String(bid), yes_ask_dollars: String(ask), yes_bid_size_fp: '150', yes_ask_size_fp: '200', last_price_dollars: String(bid), volume_fp: '120000', occurrence_datetime: iso(KICK + 3 * 3600),
+    // the contract's wording: made up for this fixture, in the place the list carries it. o.rules === false: the list does not carry it.
+    rules_primary: o.rules === false ? undefined : 'Made-up wording for the checks: resolves to Yes if ' + (code === 'SF' ? 'San Francisco' : 'Kansas City') + ' wins the game scheduled for Dec 27, 2026.' });
   return [mk('SF', o.sfBid === undefined ? 0.31 : o.sfBid, o.sfAsk === undefined ? 0.33 : o.sfAsk), mk('KC', o.kcBid === undefined ? 0.67 : o.kcBid, o.kcAsk === undefined ? 0.69 : o.kcAsk)];
 }
 function candles(from, to) {
@@ -171,6 +183,7 @@ function net(o) {
   const kget = async (route, q) => {
     if (route === '/markets' && q && q.series_ticker === 'KXNFLGAME') return { markets: o.market ? markets(o) : [] };
     if (/candlesticks/.test(route)) { if (o.pathDown) throw new Error('Kalshi 503'); return candles(q.start_ts, q.end_ts); }
+    if (route === '/markets' && q && q.event_ticker && o.ladders) return { markets: o.ladders(String(q.event_ticker)) || [] }; // o.ladders(eventTicker): made-up spread and total contracts for the market page
     if (/^\/series\//.test(route)) return { series: { fee_type: 'quadratic', fee_multiplier: 1 } };
     return { markets: [], trades: [], candlesticks: [] };
   };
@@ -185,8 +198,8 @@ function fetchStub(o) {
   for (let wk = 1; wk <= 16; wk++) { add(wk, 'SF', 'KC', wk === 16 ? -9.5 : 6.2, wk === 16 ? -6.1 : 2.4); add(wk, 'KC', 'SF', 3.1, 0.8); add(wk, 'NE', 'SEA', -1.2, -0.4); add(wk, 'SEA', 'NE', 0.9, 1.6); }
   if (o.badCell) eff.push('REG,3,DAL,NYG,2026_03_DAL_NYG,30,1,25,NA,1.5');
   return async (url) => { const u = String(url);
-    if (/schedules\/games\.csv/.test(u)) return o.archiveDown ? { ok: false, status: 503, text: async () => '' } : { ok: true, status: 200, text: async () => archiveText() };
+    if (/schedules\/games\.csv/.test(u)) return o.archiveDown ? { ok: false, status: 503, text: async () => '' } : { ok: true, status: 200, text: async () => (typeof o.archive === 'string' ? o.archive : archiveText()) }; // o.archive: a made-up schedule file in place of the excerpt
     if (/stats_team/.test(u)) return o.effDown ? { ok: false, status: 503, text: async () => '' } : { ok: true, status: 200, text: async () => eff.join('\n') };
     return { ok: false, status: 404, text: async () => '', json: async () => ({}) }; };
 }
-module.exports = { ID, EV, TSF, TKC, KICK, SF, KC, event, summary, report, markets, candles, drives, net, fetchStub, archiveText };
+module.exports = { ID, EV, TSF, TKC, KICK, SF, KC, ODDS, event, summary, report, markets, candles, drives, net, fetchStub, archiveText };

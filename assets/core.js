@@ -244,7 +244,7 @@
     var k = money || function (x) { return '$' + Math.round(x / 1000) + 'k'; }; var c = function (x) { return Math.round(x * 100) + '¢'; };
     var maker = !!(a.maker && a.maker.is); var where = a.title + (a.cat ? ' (' + a.cat + ')' : '');
     if (a.sell) {
-      var left = a.kind === 'switch' ? ', bought ' + k(a.bought) + ' of ' + a.to : a.heldShares === null || a.heldShares === undefined ? '. What it still holds could not be read' : a.dust ? ', under 1 share left' : a.left ? ', still holds ' + k(a.left) : a.kind === 'exit' ? ', nothing left' : '';
+      var left = a.kind === 'switch' ? ', bought ' + k(a.bought) + ' of ' + a.to : a.heldShares === null || a.heldShares === undefined ? '. What it still holds could not be read' : a.dust ? ', under 1 share left' : a.left ? ', still holds ' + k(a.left) : a.kind === 'exit' ? ', nothing left' : (a.left === null || a.left === undefined) && a.heldShares >= 1 ? ', still holds ' + Math.round(a.heldShares).toLocaleString('en-US') + ' shares' : ''; // shares, when the holdings gave no cost for them
       return { tell: !maker, sell: true, title: a.whale + (a.kind === 'switch' ? ' switched from ' + a.outcome + ' to ' + a.to : a.kind === 'exit' ? ' sold out of ' + a.outcome : ' sold ' + k(a.sold) + ' of ' + a.outcome),
         body: where + '. Sold ' + k(a.sold) + (a.price ? ' at ' + c(a.price) : '') + left + '.' };
     }
