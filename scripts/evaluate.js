@@ -218,6 +218,11 @@ function evaluate(input, opts) {
   if (hung.length) { const evs = new Set(hung.map((r) => r.event)); const why = {}; for (const r of hung) why[r.unresolved] = (why[r.unresolved] || 0) + 1;
     out.unresolvedGames = { events: evs.size, records: hung.length, why };
     out.warnings.push(hung.length + (hung.length === 1 ? ' record is' : ' records are') + ' from ' + evs.size + (evs.size === 1 ? ' game' : ' games') + ' with no settled result (two equally new exports name different winners, or play resumed after a closing score). They are in no score until that is resolved.'); }
+  // What the scores below do NOT cover, said in one place. A report on part of the held-out records reads like a
+  // report on all of them unless it says how many are missing and why.
+  out.scoredShare = clean.length ? r4(scored.length / clean.length) : null;
+  if (out.noOutcome) out.warnings.push(out.noOutcome + ' of ' + clean.length + ' held-out ' + (clean.length === 1 ? 'record has' : 'records have') + ' no result (the game is not finished, it ended level, or it was voided), so ' + (out.noOutcome === 1 ? 'it is' : 'they are') + ' in no score. The scores are for the other ' + scored.length + '.');
+  if (skipped) out.warnings.push(skipped + (skipped === 1 ? ' row' : ' rows') + ' could not be read and ' + (skipped === 1 ? 'is' : 'are') + ' in nothing here.');
   const loose = loosely.length;
   if (loose) { const ls = loosely.filter((r) => r.outcome !== null); out.notPointInTime = loose; out.notPointInTimeScore = ls.length ? { scored: ls.length, model: { brier: r4(brier(ls, 'model')) }, market: { brier: r4(brier(ls, 'market')) } } : null;
     out.warnings.push(loose + ' held-out ' + (loose === 1 ? 'record is' : 'records are') + ' from rows logged before the model\'s input was written down each minute. Their pre-game figure is the one on record now, which is not proof of what was known then, so they are in none of the main figures.'); }
