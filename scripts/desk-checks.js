@@ -369,6 +369,7 @@ const tick = async (P, ms) => { for (const t of [...P.intervals.values()]) if (t
       A = await build('pre', { status: st }); P = open(A); await P.go('#g=nfl:' + F.ID); S = await openFold(P, 'scn');
       assert.ok(new RegExp('This game is ' + word + '\\. Whether a bet or a contract stands, is void or carries over to another day is the sportsbook\'s or the exchange\'s own rule, and it is not known here\\. Nothing is graded below\\.').test(S.textContent), S.textContent.slice(0, 300));
       assert.ok(!/as it stands/.test(text(S, 'scn-say')) && /No score is used for a game that is/.test(S.textContent)); eq(byClass(S, 'scn-acts').length, 0, 'and no what-if score is offered');
+      const chg = text(P.els.gDesk, 'change').replace(/ +/g, ' '); assert.ok(new RegExp('This game is ' + word + '\\.').test(chg) && !/Starts (Postponed|Cancelled)/.test(chg), 'the line under the score read "Starts Postponed.": ' + chg); if (word === 'postponed') assert.ok(/The scoreboard gives no new time; it was listed for /.test(chg), chg);
     }
     A = await build('live', { status: 'STATUS_SUSPENDED' }); P = open(A); await P.go('#g=nfl:' + F.ID); S = await openFold(P, 'scn'); assert.ok(/This game is suspended\..*The score below is where it stopped, not a result\./.test(S.textContent));
     // nothing on the desk states a settlement rule the feed did not give
