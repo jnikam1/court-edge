@@ -293,14 +293,18 @@ const near = (x, y, tol) => Math.abs(x - y) <= (tol || 1e-9);
     const env = { APP_URL: 'https://app.test', EVERY: '1', DB: { prepare: (sql) => st(sql, []), batch: async (list) => list.map((x) => x.go()) } };
     const worker = (await import(path.join(root, 'worker/src/index.js') + '?ufc')).default;
     let feed = {}; let result = null; const realFetch = global.fetch; const realNow = Date.now; let clock = 1794700000000;
+    // over: markets Kalshi itself reports as finished. A bout leaving the list is not enough to call it over (the
+    // logger now asks Kalshi about it by name), so the first bout's two markets are finished here when it leaves.
+    const over = {};
     // Kalshi answers a single market as { market } and a list of tickers as { markets }; the logger asks for results by list
-    global.fetch = async (u) => { if (String(u).indexOf('kalshi.com') >= 0) { const t = /tickers=([^&]+)/.exec(String(u)); return { ok: true, status: 200, json: async () => (t ? { markets: decodeURIComponent(t[1]).split(',').map((ticker) => ({ ticker, status: result ? 'finalized' : 'active', result: result || '', yes_bid_dollars: '0.0000', yes_ask_dollars: '1.0000', settlement_value_dollars: result === 'yes' ? '1.0000' : '0.0000' })) } : { market: { result } }) }; } const k = Object.keys(feed).find((x) => String(u).indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? feed[k] : {}) }; };
+    global.fetch = async (u) => { if (String(u).indexOf('kalshi.com') >= 0) { const t = /tickers=([^&]+)/.exec(String(u)); return { ok: true, status: 200, json: async () => (t ? { markets: decodeURIComponent(t[1]).split(',').map((ticker) => { const r = over[ticker] || result; return { ticker, status: r ? 'finalized' : 'active', result: r || '', yes_bid_dollars: '0.0000', yes_ask_dollars: '1.0000', settlement_value_dollars: r === 'yes' ? '1.0000' : '0.0000' }; }) } : { market: { result } }) }; } const k = Object.keys(feed).find((x) => String(u).indexOf(x) >= 0); return { ok: true, status: 200, json: async () => (k ? feed[k] : {}) }; };
     Date.now = () => clock;
     const F = (code, an, bn, ab, start) => ({ lg: 'ufc', card: '26NOV14', event: 'KXUFCFIGHT-26NOV14' + code, state: 'upcoming', start, a: code.slice(0, 3), b: code.slice(3), an, bn, at: 'T-' + code.slice(0, 3), bt: 'T-' + code.slice(3), ab, aa: ab + 0.01, bb: Math.round((0.99 - ab) * 100) / 100, ba: Math.round((1 - ab) * 100) / 100, sa: null, sb: null, period: null, clock: null, book: null });
     const run = async (games) => { feed = { '/api/sports': { games, inj: [], teams: [], feeds: {} }, '/api/alerts': { alerts: [] }, '/api/scan': { matches: [] } }; let p; await worker.scheduled({}, env, { waitUntil: (x) => { p = x; } }); await p; clock += 60000; };
     const one = F('MILMCK', 'Jim Miller', 'Terrance McKinney', 0.32, 1000); const two = F('GANHOK', 'Ciryl Gane', 'Josh Hokit', 0.66, 2000); const n = () => db.prepare("SELECT COUNT(*) n FROM signals WHERE setup = 'ufc_fav'").get().n;
     try {
       await run([one, two]); await run([one, two]); assert.strictEqual(n(), 0, 'nothing is bought while the card just sits there');
+      over['T-MIL'] = 'no'; over['T-MCK'] = 'yes';
       await run([two]);                                                 // the first bout's market closed: Gane v Hokit is next
       const s = db.prepare("SELECT * FROM signals WHERE setup = 'ufc_fav'").get(); assert.strictEqual(s.name, 'Ciryl Gane'); assert.strictEqual(s.entry, 0.67); assert.strictEqual(s.status, 'open');
       await run([two]); assert.strictEqual(n(), 1, 'bought once');

@@ -268,7 +268,7 @@ const scanOf = (S, alerts, o) => Object.assign({ asOf: new Date(S.clock).toISOSt
       assert.ok((await S.post('/latest', { endpoint: PHONE, v: 2 })).body.notes.some((x) => /is off the injury report/.test(x.title)));
     } finally { S.done(); }
     await withLibs({ getJson: async (url) => (/injuries/.test(url) ? { injuries: [{ displayName: 'Denver Broncos', injuries: [] }, { injuries: [{ athlete: { displayName: 'A B', team: { abbreviation: 'LAR' } }, status: 'Out' }] }] } : {}) }, async (lib) => {
-      assert.ok(/inj\.named\.has\(nameKey\(team\.full\)\)/.test(read('lib/sports.js')), 'a team with a section and nobody in it is covered'); void lib; });
+      assert.ok(/keys\.some\(\(k\) => inj\.named\.has\(k\)\)/.test(read('lib/sports.js')), 'a team with a section and nobody in it is covered'); void lib; }); // marker updated (1f3f333 follow-up): the same test of the team's names, now written over a list of them; the behaviour is exercised in followup2-checks.js
   });
 
   await check('H5 inputs: a period and clock that cannot both be true give no estimate (15:00 in a 12-minute quarter was 63.4% and a paper trade), and a market row that says it is closed is not a game even in a list of open ones', async () => {
@@ -326,7 +326,12 @@ const scanOf = (S, alerts, o) => Object.assign({ asOf: new Date(S.clock).toISOSt
     const w = { w: 'mock', name: 'Demo', volume: 1e6, pnl: 50000, cats: [{ k: 'NBA', grade: 'strong', net: 10000, n: 100, roi: 0.1 }] }; const fill = (side, size) => ({ timestamp: 1000, type: 'TRADE', side, condition_id: '0xdef', slug, title: den.title, outcome: 'Denver', outcome_index: 0, usdc_size: size / 2, size });
     await withLibs({ getJson: async () => ({}) }, async (lib) => { const A = lib('alerts');
       assert.deepStrictEqual(A.seriesBook([den, fut('Denver', 2000, 2028), fut('Oklahoma City', 300000, 2028)], slug).pay, { Denver: 120000, 'Oklahoma City': 0 }, 'two 2028 futures at 50¢ each turned a 2026 game book round');
-      assert.strictEqual(A.seriesBook([den, fut('Denver', 2000, 2026), fut('Oklahoma City', 300000, 2026)], slug).lead, 'Oklahoma City', 'the same pair dated for this match\'s year is the same bet');
+      // (The positive case is a match that settles a title by itself. It was written here as a dated NBA game, which is
+      // one game of a series and settles none: the 1f3f333 review showed that netting those turned a Game 1 book round.
+      // That case is now the negative below, and the positive one is a single-match final.)
+      const fin = 'nfl-den-okc-2026-12-28'; const den1 = Object.assign({}, den, { slug: fin, event_slug: fin });
+      assert.strictEqual(A.seriesBook([den1, fut('Denver', 2000, 2026), fut('Oklahoma City', 300000, 2026)], fin).lead, 'Oklahoma City', 'the same pair dated for this match\'s year is the same bet');
+      assert.strictEqual(A.seriesBook([den, fut('Denver', 2000, 2026), fut('Oklahoma City', 300000, 2026)], slug).lead, 'Denver', 'one dated NBA game settles no title, whatever the year');
       assert.strictEqual(A.seriesBook([den, Object.assign(fut('Denver', 2000, 2026), { title: 'Will Denver win the title?' }), Object.assign(fut('Oklahoma City', 300000, 2026), { title: 'Will Oklahoma City win the title?' })], slug).lead, 'Denver', 'an undated title proves nothing'); });
     const run = (activity, holding) => withLibs({ getJson: async (url) => (/\/activity/.test(url) ? { data: activity, pagination: { has_more: false } } : new URL(url).searchParams.has('condition') ? holding : { data: [den], pagination: { has_more: false } }) }, (lib) => lib('alerts').check(w, 0, { maxPages: 4, minStake: 50000, minAdd: 10000 }));
     let r = await run([fill('BUY', 40000)], { data: [den], pagination: { has_more: false } }); assert.strictEqual(r.alerts.length, 1); assert.strictEqual(r.unread, 0);

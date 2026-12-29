@@ -30,6 +30,15 @@
 // describe how the plans did and cannot say whether the rule beats the market: for that, every decision the rule faced
 // is needed, taken or not (--games builds that for the score model from the logger's own history).
 //
+// --games reads the logger's /games?event=... output and builds one record per minute in play. Each record uses the
+// pre-game figure the model HAD that minute, which the logger writes on the minute's own row (pre, pre_k). A minute in
+// which it had none gives no record; a board the logger read twice is one observation; the game's result is the LAST
+// closing score, and a tie there is no result. Games whose pre-game figure the logger corrected after first storing it
+// are scored apart (correctedGames) and are in none of the main figures. Rows from before the input was written down
+// are used only for games that were never corrected, and are counted (notPointInTime).
+// A plan the logger opened with no probability (the money-flow tests, the favourites record) is in no probability score.
+// It is counted with the plans, by how it ended (plans.withoutProbability).
+//
 // What is never done here:
 //   - a time that is missing or unreadable is not a time. The record is counted as unreadable, not filed under 1970.
 //   - a record the logger flagged as opened from a wrong input is left out of every score (counted in `excluded`).
@@ -60,9 +69,15 @@ function normalise(rows) {
     const fromLog = r.status !== undefined && r.entry !== undefined; // a row from the logger's /signals
     const outcome = fromLog ? (r.status === 'settled' && (r.exit === 0 || r.exit === 1) ? r.exit : null) : (r.outcome === 0 || r.outcome === 1 ? r.outcome : null);
     const model = Number(r.model); const market = Number(fromLog ? r.entry : r.market); const t = timeOf(r.t); const event = r.event || r.card || null;
+    // A plan the logger opened WITHOUT a probability (the money-flow tests, the favourites record) has nothing for the
+    // probability scores, but how it ended is still a result. It is kept for the plan summary only (noModel) instead
+    // of being dropped as unreadable, which hid every such plan's ending.
+    const planOnly = fromLog && (r.model === null || r.model === undefined) && t !== null && !!event && market > 0 && market < 1;
+    if (planOnly) { out.push({ t, event: String(event), model: null, market, outcome, ask: null, eligible: false, flagged: !!r.flag, noModel: true, status: r.status, net: typeof r.net === 'number' && Number.isFinite(r.net) ? r.net : null }); continue; }
     if (t === null || !event || !(model > 0 && model < 1) || !(market > 0 && market < 1)) { skipped++; continue; }
     const ask = fromLog ? Number(r.entry) : r.ask === undefined || r.ask === null ? null : Number(r.ask);
     const row = { t, event: String(event), model, market, outcome, ask: ask !== null && ask > 0 && ask < 1 ? ask : null, eligible: r.eligible !== false && !r.flag, flagged: !!r.flag };
+    if (r.corrected) row.corrected = true; if (r.pit === false) row.pit = false;
     if (fromLog) { row.status = r.status; row.net = typeof r.net === 'number' && Number.isFinite(r.net) ? r.net : null; }
     out.push(row);
   }
@@ -91,16 +106,35 @@ function split(rows, share) {
 function fromGames(games) {
   const out = []; const list = Array.isArray(games) ? games : [games];
   for (const g of list) {
-    const snaps = ((g && g.snaps) || []).filter((r) => r && r.event); const pre = g && g.pregame; if (!snaps.length || !pre || !(pre.p > 0 && pre.p < 1)) continue;
-    const ref = pre.ticker || snaps[0].a_ticker || null; // the market every record of this game is about
-    const turned = (r) => (!ref || !r.a_ticker || r.a_ticker === ref ? r : r.b_ticker === ref ? Object.assign({}, r, { a_bid: r.b_bid, a_ask: r.b_ask, a_score: r.b_score, b_score: r.a_score }) : null);
-    const fin = snaps.map(turned).filter((r) => r && r.state === 'closing' && typeof r.a_score === 'number' && typeof r.b_score === 'number' && r.a_score !== r.b_score).pop();
-    const outcome = fin ? (fin.a_score > fin.b_score ? 1 : 0) : null;
-    for (const raw of snaps) {
+    const snaps = ((g && g.snaps) || []).filter((r) => r && r.event); const pre = (g && g.pregame) || null; if (!snaps.length) continue;
+    const ref = (pre && pre.ticker) || snaps[0].a_ticker || null; // the market every record of this game is about
+    // A row turned to that market: its prices, its score, and the pre-game chance the model was given that minute.
+    const turned = (r) => (!ref || !r.a_ticker || r.a_ticker === ref ? r : r.b_ticker === ref ? Object.assign({}, r, { a_bid: r.b_bid, a_ask: r.b_ask, a_score: r.b_score, b_score: r.a_score, pre: typeof r.pre === 'number' ? Math.round((1 - r.pre) * 1000) / 1000 : r.pre }) : null);
+    // How it ended: the LATEST closing row decides, and only if it has a winner. An earlier "101-95" is not the result
+    // when the row after it says 99-99: the scoreboard was still moving, and nothing is known until it stops.
+    const closing = snaps.map(turned).filter((r) => r && r.state === 'closing').sort((x, y) => (timeOf(x.t) || 0) - (timeOf(y.t) || 0)).pop() || null;
+    const outcome = closing && typeof closing.a_score === 'number' && typeof closing.b_score === 'number' && closing.a_score !== closing.b_score ? (closing.a_score > closing.b_score ? 1 : 0) : null;
+    // corrected: the logger changed this game's pre-game figure after first storing it. Every record of such a game
+    // is marked, so the evaluation can report those games on their own.
+    const corrected = !!(pre && pre.fixed); const seenAt = new Set();
+    for (const raw of [...snaps].sort((x, y) => (timeOf(x.t) || 0) - (timeOf(y.t) || 0))) {
       const r = turned(raw); if (!r || r.state !== 'live' || typeof r.a_score !== 'number' || typeof r.b_score !== 'number') continue;
-      const model = core.winProb(r.lg, pre.p, r.a_score - r.b_score, r.period, r.clock); const q = core.buyable({ bid: r.a_bid, ask: r.a_ask }); const t = timeOf(r.src) || timeOf(r.t);
-      if (model === null || !q.ok || !(r.a_bid > 0) || r.a_ask - r.a_bid > 0.1 + 1e-9 || t === null) continue; // no estimate (an impossible clock, say), or no two-sided price to compare it with
-      out.push({ t, event: r.event, model, market: Math.round((r.a_bid + r.a_ask) * 500) / 1000, ask: r.a_ask, outcome, eligible: false });
+      // One record per observation of the source. The logger can read the same board twice (it is asked every minute
+      // and the app keeps its answer for a few seconds): the second row is the same observation, not a second decision.
+      const t = timeOf(r.src) || timeOf(r.t); if (t === null || seenAt.has(t)) continue; seenAt.add(t);
+      // The pre-game chance is the one the model HAD that minute, written on the row by the logger (pre, pre_k = 1).
+      // A minute in which it had none gives no record. Only rows from before the logger kept this fall back to the
+      // pregame table, and only for a game whose figure was never corrected: a corrected figure read back onto
+      // earlier minutes rewrote a 69.6% decision as 30.4%. Those records are marked (pit false): the input is the
+      // one that stands now, which is not proof of what was known then.
+      const kept = r.pre_k === 1; let p0 = null;
+      if (kept) p0 = typeof r.pre === 'number' && r.pre > 0 && r.pre < 1 ? r.pre : null;
+      else if (pre && !corrected && pre.p > 0 && pre.p < 1) p0 = pre.p;
+      if (p0 === null) continue;
+      const model = core.winProb(r.lg, p0, r.a_score - r.b_score, r.period, r.clock); const q = core.buyable({ bid: r.a_bid, ask: r.a_ask });
+      if (model === null || !q.ok || !(r.a_bid > 0) || r.a_ask - r.a_bid > 0.1 + 1e-9) continue; // no estimate (an impossible clock, say), or no two-sided price to compare it with
+      const rec = { t, event: r.event, model, market: Math.round((r.a_bid + r.a_ask) * 500) / 1000, ask: r.a_ask, outcome, eligible: false };
+      if (corrected) rec.corrected = true; if (!kept) rec.pit = false; out.push(rec);
     }
   }
   return out;
@@ -126,15 +160,27 @@ const held = (r) => (r.outcome ? 1 : 0) - r.ask - core.takerFee(r.ask, 1);
 function evaluate(input, opts) {
   const o = Object.assign({ split: 0.7, seed: 1 }, opts || {}); const { rows, skipped } = normalise(input);
   const sp = split(rows, o.split); const kept = sp.test.filter((r) => !r.flagged); // a record the logger marked as opened from a wrong input is in no score
-  const scored = kept.filter((r) => r.outcome !== null); const bets = scored.filter((r) => r.eligible && r.ask !== null);
+  // The probability scores are for records that HAVE a probability, from games whose input was never corrected.
+  // A plan with no probability is counted with the plans below; a corrected game is scored on its own (correctedGames).
+  const probs = kept.filter((r) => !r.noModel); const clean = probs.filter((r) => !r.corrected); const redone = probs.filter((r) => r.corrected);
+  const scored = clean.filter((r) => r.outcome !== null); const bets = scored.filter((r) => r.eligible && r.ask !== null);
   const events = new Set(scored.map((r) => r.event)).size;
   const out = { records: rows.length, unreadable: skipped, events: sp.events, trainRecords: sp.train.length, testRecords: sp.test.length, testFrom: sp.cutAt, testScored: scored.length, testEvents: events,
-    coverage: kept.length ? r4(kept.filter((r) => r.eligible).length / kept.length) : null, noOutcome: kept.length - scored.length, excluded: sp.test.length - kept.length, straddling: sp.straddling, straddlingRecords: sp.straddle.length, warnings: [] };
+    coverage: clean.length ? r4(clean.filter((r) => r.eligible).length / clean.length) : null, noOutcome: clean.length - scored.length, excluded: sp.test.length - kept.length, straddling: sp.straddling, straddlingRecords: sp.straddle.length, warnings: [] };
+  const noModel = kept.filter((r) => r.noModel).length; if (noModel) out.withoutProbability = noModel; // plans the logger opened with no probability: in the plan summary only
+  // Games whose pre-game figure the logger corrected after first storing it, on their own: how many, and how their
+  // records scored. They are in none of the figures above or below.
+  if (redone.length) { const rs = redone.filter((r) => r.outcome !== null);
+    out.correctedGames = { events: new Set(redone.map((r) => r.event)).size, records: redone.length, scored: rs.length, model: rs.length ? { brier: r4(brier(rs, 'model')) } : null, market: rs.length ? { brier: r4(brier(rs, 'market')) } : null,
+      note: 'Each record uses the pre-game figure the model had at that minute, so records from before the correction carry the figure that was later replaced. Reported apart: they measure a wrong input as much as the model.' }; }
+  const loose = clean.filter((r) => r.pit === false).length;
+  if (loose) { out.notPointInTime = loose; out.warnings.push(loose + ' held-out ' + (loose === 1 ? 'record is' : 'records are') + ' from rows logged before the model\'s input was written down each minute. Their pre-game figure is the one on record now, which is not proof of what was known then.'); }
   // The paper plans themselves, apart from the probability scores: how each ended and what it returned under the
   // logger's own fill rules. Counted from held-out records that carry the logger's result (net).
   const plans = kept.filter((r) => r.status !== undefined && r.net !== null && r.status !== 'open' && r.status !== 'void' && r.status !== 'missed');
   if (plans.length) { const by = {}; for (const r of plans) by[r.status] = (by[r.status] || 0) + 1; const nets = plans.map((r) => r.net);
-    out.plans = { n: plans.length, events: new Set(plans.map((r) => r.event)).size, endings: by, madeMoney: nets.filter((x) => x > 0).length, lostMoney: nets.filter((x) => x < 0).length, meanNetCents: r4(nets.reduce((a, b) => a + b, 0) / nets.length),
+    const free = plans.filter((r) => r.noModel); const byFree = {}; for (const r of free) byFree[r.status] = (byFree[r.status] || 0) + 1;
+    out.plans = { n: plans.length, events: new Set(plans.map((r) => r.event)).size, endings: by, withoutProbability: free.length ? { n: free.length, endings: byFree } : undefined, madeMoney: nets.filter((x) => x > 0).length, lostMoney: nets.filter((x) => x < 0).length, meanNetCents: r4(nets.reduce((a, b) => a + b, 0) / nets.length),
       interval95: interval(plans, (x) => x.reduce((a, r) => a + r.net, 0) / x.length, o.seed + 2), note: 'The logger\'s paper result per contract, after fees, on its own fill rules: ask in, a sized bid out, a target taken as a resting sale. Only plans that were opened are here, so this says how they did, not whether the rule beats the market.' }; }
   if (sp.straddling) out.warnings.push(sp.straddling + ' ' + (sp.straddling === 1 ? 'event has' : 'events have') + ' records on both sides of the cut-off and ' + (sp.straddling === 1 ? 'is' : 'are') + ' in neither half.');
   if (!scored.length) { out.warnings.push('No held-out record has a result yet, so there is nothing to score.'); return out; }

@@ -173,6 +173,61 @@
     for (var i = 0; i < sets.length; i++) if (!Array.isArray(sets[i]) || ga[i] !== sets[i][0] || gb[i] !== sets[i][1]) return false;
     return true;
   }
+  // ---- joining a tennis point feed to a match: one rule for the scanner, the logger and the page ----
+  // The point feed knows a match only by its players' names. Surnames alone joined a WTA match's points to an ATP match
+  // between two other people with the same surnames, and a point score from two hours ago was kept as this minute's.
+  // So before anybody uses a point score or a server from the feed, all of this has to hold:
+  //   people   both surnames match, and where both sources give a first name the first names agree as well;
+  //   tour     the feed's row is not for the other tour (men's against women's), when both say;
+  //   one row  exactly one row of the feed fits, not two;
+  //   time     the row is no older than POINT_MAX_MS, by the older of its own stamp and when the feed was fetched;
+  //   score    its games agree with the scoreboard on EVERY set. With no scoreboard to compare with there is no join.
+  // Returns { ok, why, fresh, at, age, points, server, flip, row }; points and server are null unless all of it held.
+  var POINT_MAX_MS = 150000;
+  function nameParts(n) { var s = String(n === null || n === undefined ? '' : n); try { s = s.normalize('NFKD').replace(/[\u0300-\u036f]/g, ''); } catch (e) { /* no normalize: use it as it is */ } return s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean); }
+  function lastKey(n) { var p = nameParts(n); return p[p.length - 1] || ''; }
+  // Two names for one player? What comes before the surname has to agree where both give it: "Arthur Able" and
+  // "A. Able" or "Art Able" can be one player, "Arthur Able" and "Anna Able" cannot.
+  function sameFirst(n1, n2) { var f = function (n) { var p = nameParts(n); return p.length > 1 ? p[0] : ''; }; var a = f(n1), b = f(n2); return !a || !b || a.indexOf(b) === 0 || b.indexOf(a) === 0; }
+  function tourKind(t) { var s = String(t === null || t === undefined ? '' : t).toLowerCase(); if (!s) return null; if (/wta|women|ladies|girls|\bw\d|itf w/.test(s)) return 'w'; if (/atp|challenger|^ch$|\bmen|boys|davis|itf m/.test(s)) return 'm'; return null; }
+  function pointsFor(m, rows, sets, nowMs, fetched) {
+    var no = function (why, x) { return { ok: false, why: why, fresh: false, at: null, age: null, points: null, server: null, flip: false, row: x || null }; };
+    if (!m || !m.a || !m.b || !Array.isArray(rows)) return null;
+    var la = lastKey(m.a.name), lb = lastKey(m.b.name); if (!la || !lb || la === lb) return null;
+    var named = []; var mk = tourKind(m.tour);
+    for (var i = 0; i < rows.length; i++) { var q = rows[i]; if (!q) continue; var k1 = q.k1 || lastKey(q.p1), k2 = q.k2 || lastKey(q.p2);
+      if (k1 === la && k2 === lb) named.push({ q: q, flip: false }); else if (k1 === lb && k2 === la) named.push({ q: q, flip: true }); }
+    if (!named.length) return null; // the feed does not have this pair at all
+    var fit = named.filter(function (h) { var pa = h.flip ? h.q.p2 : h.q.p1, pb = h.flip ? h.q.p1 : h.q.p2; var qk = tourKind(h.q.tour); return sameFirst(pa, m.a.name) && sameFirst(pb, m.b.name) && !(mk && qk && mk !== qk); });
+    if (!fit.length) return no('other-match', named[0].q);
+    if (fit.length > 1) return no('two-rows', fit[0].q);
+    var x = fit[0].q, flip = fit[0].flip;
+    var own = stampMs(x.t), got = stampMs(fetched); var at = own !== null && got !== null ? Math.min(own, got) : own !== null ? own : got;
+    var age = at === null ? null : nowMs - at; var fresh = age !== null && age <= POINT_MAX_MS && age > -60000;
+    var g = Array.isArray(x.games) ? x.games : []; var ga = flip ? g[1] : g[0], gb = flip ? g[0] : g[1];
+    var agree = setsAgree(sets, ga, gb);
+    var out = { ok: agree, why: !agree ? (Array.isArray(sets) && sets.length ? 'score' : 'no-score') : !fresh ? (age === null ? 'no-time' : 'old') : null, fresh: fresh, at: at === null ? null : Math.floor(at / 1000), age: age === null ? null : Math.round(age / 1000), points: null, server: null, flip: flip, row: x };
+    if (agree && fresh) { out.points = Array.isArray(x.points) && x.points.length === 2 ? (flip ? [x.points[1], x.points[0]] : [x.points[0], x.points[1]]) : null; out.server = x.server === 1 || x.server === 2 ? ((x.server === 1) !== flip ? 'a' : 'b') : null; }
+    return out;
+  }
+  // ---- which way a Kalshi trade went: one rule for every sport ----
+  // Kalshi reports the outcome the taker ended up long in taker_outcome_side ('yes' or 'no'); the older taker_side says
+  // the same and is being withdrawn, and taker_book_side says it in book words ('bid' is yes). Read in that order.
+  // null: the trade does not say, and it is NOT counted as a "no" (that turned $40k on one side into $40k on the other).
+  function takerYes(t) {
+    if (!t) return null; var v = function (x) { return String(x === null || x === undefined ? '' : x).toLowerCase(); };
+    var o = v(t.taker_outcome_side); if (o === 'yes') return true; if (o === 'no') return false;
+    var s = v(t.taker_side); if (s === 'yes') return true; if (s === 'no') return false;
+    var b = v(t.taker_book_side); if (b === 'bid') return true; if (b === 'ask') return false;
+    return null;
+  }
+  // Is a Kalshi market finished for good? Only a result, or a status Kalshi uses after trading has ended. A market
+  // that is paused ('inactive'), not yet open, or whose status did not come through is NOT finished: it retired a
+  // price alert for good, and opened the next bout's favourite before anybody had fought.
+  var ENDED = { closed: 1, determined: 1, finalized: 1, settled: 1, disputed: 1, amended: 1 };
+  function marketOver(status, result) { var r = String(result === null || result === undefined ? '' : result).toLowerCase(); return r === 'yes' || r === 'no' || r === 'scalar' || !!ENDED[String(status === null || status === undefined ? '' : status).toLowerCase()]; }
+  function marketOpen(status) { return status === 'active' || status === 'open'; }
+
   // One wallet alert, worded once for the phone, the page and the command line, with whether it is worth a
   // notification at all. tell is false for a market maker's fill (or a wallet that loses over its life), a hedge, and a
   // trim of the lighter side. A sale is known from the fills; when what is left could not be read, the note says so
@@ -192,7 +247,7 @@
       body: where + '. Bought at ' + c(a.paid) + ', stake now ' + k(a.stake) + '.' };
   }
 
-  return { MODEL_VERSION: MODEL_VERSION, clockOk: clockOk, stampMs: stampMs, outcome: outcome, setsAgree: setsAgree, whaleNote: whaleNote, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
+  return { POINT_MAX_MS: POINT_MAX_MS, pointsFor: pointsFor, lastKey: lastKey, sameFirst: sameFirst, tourKind: tourKind, takerYes: takerYes, marketOver: marketOver, marketOpen: marketOpen, MODEL_VERSION: MODEL_VERSION, clockOk: clockOk, stampMs: stampMs, outcome: outcome, setsAgree: setsAgree, whaleNote: whaleNote, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
     sideOf: sideOf, sellable: sellable, buyable: buyable, entry: entry, onCent: onCent, FEES: FEES, feeMult: feeMult, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor, sellNow: sellNow,
     QUOTE_MAX_MS: 90000 }; // how old a quote may be and still be acted on, in the page and everywhere else
 });

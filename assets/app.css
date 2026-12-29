@@ -51,13 +51,21 @@ main { max-width: 720px; margin: 0 auto; padding: 16px max(16px, env(safe-area-i
 .net { background: var(--bad-bg); color: var(--bad); font-size: 13px; font-weight: 600; padding: 8px 16px; text-align: center; }
 
 /* primary navigation: bottom bar on phones, sidebar on wide screens */
-.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 15; background: var(--panel); border-top: 1px solid var(--line); display: grid; grid-template-columns: repeat(4, 1fr); padding: 4px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); transform: translateY(var(--vv-down, 0px)); }
+.tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 15; background: var(--panel); border-top: 1px solid var(--line); display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); padding: 4px max(8px, env(safe-area-inset-right)) max(6px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); transform: translateY(var(--vv-down, 0px)); }
 .tabbar a { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; min-height: 52px; color: var(--muted); text-decoration: none; font: 600 12px/1 var(--body); position: relative; border-radius: 8px; }
 .tabbar a[aria-current="page"] { color: var(--accent); }
 .tabbar .sec, .tabbar .brand { display: none; }
 .badge { display: inline-block; min-width: 18px; padding: 2px 5px; border-radius: 9px; background: var(--accent); color: var(--on-accent); font: 700 11px/1.3 var(--body); text-align: center; }
 .tabbar .badge { position: absolute; top: 4px; left: 50%; margin-left: 6px; }
-.tabbar.act { grid-template-columns: 48px 1fr 1fr; gap: 8px; padding-top: 8px; }
+/* Every column of both bars may shrink below the width of its label (minmax(0, 1fr)), and the label wraps inside it.
+   With 1fr alone a column is never narrower than its longest word, so at large text the bar was wider than the phone
+   and the whole page scrolled sideways under it. */
+.tabbar a, .tabbar.act button { min-width: 0; overflow-wrap: anywhere; text-align: center; }
+.tabbar.act { grid-template-columns: 48px minmax(0, 1fr) minmax(0, 1fr); gap: 8px; padding-top: 8px; }
+.tabbar.act button.pri { line-height: 1.15; padding: 4px 6px; }
+/* ...and when the bar is narrow for its text size, the two buttons give their icons' room to their words. */
+#actbar { container-type: inline-size; }
+@container (max-width: 19em) { .tabbar.act button.pri svg { display: none; } }
 .tabbar.act button { min-height: 48px; border-radius: 10px; font: 600 15px var(--body); border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 8px; }
 .tabbar.act button.pri { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
 .tabbar.act button.on { color: var(--accent); border-color: var(--accent); }
@@ -76,7 +84,7 @@ body:not(.on-detail) #actbar { display: none; }
 .seg input.mini { width: 104px; font: 500 16px var(--body); padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); min-height: 36px; }
 @media (pointer: coarse), (max-width: 959px) { .seg input.mini { min-height: 44px; } }
 .flabel { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
-.fgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.fgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 .flag { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; color: var(--ink); background: var(--idle-bg); border-radius: 8px; padding: 8px 12px; }
 .flag .ic { width: 16px; height: 16px; margin-top: 1px; color: var(--muted); }
 .kv.k4 { grid-template-columns: 1fr auto auto auto; }
@@ -91,12 +99,12 @@ button.go.pri { background: var(--accent); border-color: var(--accent); color: v
 .back { background: none; border: 0; padding: 0; min-height: 44px; color: var(--accent); font: 600 15px var(--body); cursor: pointer; text-align: left; }
 .field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .field input { font: 600 17px var(--body); color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; width: 100%; min-height: 44px; }
-.two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 .step { display: grid; grid-template-columns: 1fr 1fr 1.5fr 1fr 1fr; gap: 8px; align-items: center; }
 .step button { min-height: 44px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); font: 600 15px var(--body); cursor: pointer; }
 .step .v { text-align: center; font: 700 30px/1 var(--body); }
-.dtabs { position: sticky; top: 0; z-index: 5; background: var(--page); padding: 8px 0; margin: -8px 0; display: grid; grid-template-columns: repeat(3, 1fr); border-bottom: 1px solid var(--line); }
-.dtabs button { min-height: 44px; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; background: none; color: var(--muted); font: 600 15px var(--body); cursor: pointer; }
+.dtabs { position: sticky; top: 0; z-index: 5; background: var(--page); padding: 8px 0; margin: -8px 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); border-bottom: 1px solid var(--line); } /* columns may shrink below their label, which then wraps: see .tabbar */
+.dtabs button { min-width: 0; overflow-wrap: anywhere; min-height: 44px; border: 0; border-bottom: 2px solid transparent; margin-bottom: -1px; background: none; color: var(--muted); font: 600 15px var(--body); cursor: pointer; }
 .dtabs button[aria-pressed="true"] { color: var(--accent); border-bottom-color: var(--accent); }
 
 /* surfaces */
@@ -154,6 +162,17 @@ a.row:active { background: var(--idle-bg); }
 .players .name small.at { margin-left: 4px; }
 .players .num { font: 700 17px/1 var(--body); min-width: 40px; }
 .colhead { font-size: 12px; color: var(--muted); text-align: right; }
+/* The scoreboard when there is no room for a name BESIDE the score and the two prices: at large text on a small phone
+   the name was left a column a few letters wide and broke inside words ("Charger" / "s"), and the row was wider than
+   the screen. The card is measured in its own text size (em), so this follows the reader's text size, not only the
+   width of the phone: the name takes the full width, and the score and the two prices sit under it. */
+#dHead { container-type: inline-size; }
+@container (max-width: 17em) {
+  .players { grid-template-columns: minmax(0, 1fr) auto auto; row-gap: 4px; }
+  .players .name { grid-column: 1 / -1; margin-top: 6px; overflow-wrap: normal; hyphens: manual; }
+  .players .colhead:first-child { display: none; }
+  .players .sets { justify-self: start; }
+}
 .sets { display: flex; gap: 4px; justify-content: flex-end; }
 .sets b { min-width: 22px; height: 24px; padding: 0 4px; display: grid; place-items: center; border-radius: 4px; font: 600 14px/1 var(--body); color: var(--muted); background: var(--idle-bg); }
 .sets b.w { color: var(--ink); font-weight: 700; }
@@ -179,7 +198,7 @@ a.row:active { background: var(--idle-bg); }
 .kv .h { font: 600 12px var(--body); color: var(--muted); text-align: right; overflow-wrap: anywhere; }
 .kv2 { display: grid; grid-template-columns: 1fr auto; column-gap: 16px; row-gap: 8px; font-size: 14px; }
 .kv2 .k { color: var(--muted); } .kv2 .v { text-align: right; font-weight: 600; }
-.big2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.big2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
 .big2 > div { background: var(--idle-bg); border-radius: 8px; padding: 12px; min-width: 0; }
 .big2 .v { font: 700 28px/1.1 var(--body); }
 .big2 .l { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }

@@ -364,7 +364,7 @@ const board = (S, row) => { S.app['/api/sports'] = { t: S.now(), games: [row], t
     assert.strictEqual(SC.askOf({ bid: 0.75, ask: 0.77, askSize: 100 }), 0.77); assert.strictEqual(SC.askOf({ bid: 0.75, ask: 0 }), null, 'a 0¢ ask showed an 82.7¢ edge'); assert.strictEqual(SC.askOf({ bid: 0.75, ask: 0.77, askSize: 0 }), null); assert.strictEqual(SC.askOf({ bid: 0.83, ask: 0.77 }), null);
     assert.strictEqual(SC.bookOk({ a: { bid: 0.83, ask: 0.77 }, b: { bid: 0.23, ask: 0.25 } }), false, 'one player\'s crossed book spoils the pair'); assert.strictEqual(SC.bookOk({ a: { bid: 0.75, ask: 0.77 }, b: { bid: null, ask: null } }), true);
     // the point feed has to agree on every set, not just the one in play: one rule (core.setsAgree), used by the scanner and the logger
-    assert.ok(/core\.setsAgree\(sets, ga, gb\)/.test(read('lib/scan.js')) && /core\.setsAgree\(sets, ga, gb\)/.test(read('worker/src/index.js')));
+    assert.ok(/core\.pointsFor\(m, /.test(read('lib/scan.js')) && /core\.pointsFor\(m, /.test(read('worker/src/index.js')) && /var agree = setsAgree\(sets, ga, gb\);/.test(read('assets/core.js'))) /* marker updated (1f3f333 follow-up): both now join the feed through core.pointsFor, which applies setsAgree with the other conditions */;
     assert.strictEqual(Core.setsAgree([[6, 4], [0, 0]], [6, 0], [4, 0]), true); assert.strictEqual(Core.setsAgree([[6, 4], [0, 0]], [4, 0], [6, 0]), false, '6-4 on one and 4-6 on the other'); assert.strictEqual(Core.setsAgree([[6, 4], [0, 0]], [6], [4]), false);
   });
 
@@ -402,7 +402,9 @@ const board = (S, row) => { S.app['/api/sports'] = { t: S.now(), games: [row], t
     r = await run([f('BUY', 100000, 0.8)], [pos(0, 120000), pos(1, 300000)]); assert.strictEqual(r.alerts.length, 1); assert.strictEqual(r.alerts[0].outcome, 'B', 'it holds 300k of B against 120k of A: its position is B'); assert.strictEqual(r.alerts[0].quiet, true, 'and buying A was the lighter side, not an add to promote');
     // A title future is the same bet as a match only when the pair is there, the two prices add to one AND the title is
     // dated for the year of the match (the match's own address ends in its date). The dated match here is a 2028 final.
-    const FIN = 'nba-den-okc-2028-06-10'; const match = pos(0, 120000, { slug: FIN, event_slug: FIN, outcome: 'Denver', opposite_outcome: 'Oklahoma City' }); const fut = (team, out, size, price) => ({ condition_id: 'F' + team, slug: 'f', event_slug: 'title', status: 'OPEN', title: 'Will ' + team + ' win the 2028 title?', outcome: out, current_size: size, current_price: price, avg_price: 0.5 });
+    // (The match is one that settles a title by itself: an NFL final. It used to be written as a dated NBA game, which
+    // is one game of a best-of-seven and settles no title; that case is checked on its own in followup2-checks.js.)
+    const FIN = 'nfl-den-okc-2028-02-06'; const match = pos(0, 120000, { slug: FIN, event_slug: FIN, outcome: 'Denver', opposite_outcome: 'Oklahoma City' }); const fut = (team, out, size, price) => ({ condition_id: 'F' + team, slug: 'f', event_slug: 'title', status: 'OPEN', title: 'Will ' + team + ' win the 2028 title?', outcome: out, current_size: size, current_price: price, avg_price: 0.5 });
     let sb = A.seriesBook([match, fut('Denver', 'No', 300000, 0.5)], FIN); assert.strictEqual(sb.lead, 'Denver'); assert.strictEqual(sb.pay['Oklahoma City'], 0, 'a future at a similar price reversed the head-to-head');
     sb = A.seriesBook([match, fut('Denver', 'No', 300000, 0.5), fut('Oklahoma City', 'Yes', 10, 0.52)], FIN); assert.strictEqual(sb.lead, 'Oklahoma City', 'when both teams\' title prices add to one and the title is for this match\'s year, this match decides the title and it is the same bet');
   });
