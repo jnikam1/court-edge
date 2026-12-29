@@ -238,7 +238,7 @@ const gate = () => { let open; let reached; const there = new Promise((r) => { r
     assert.deepStrictEqual([J([row()]).points, J([row()]).server], [['0', '40'], 'a']); assert.deepStrictEqual(J([row({ p1: 'Bobby Brown', p2: 'Arthur Able', k1: 'brown', k2: 'able', games: [[4, 0], [6, 0]] })]).points, ['40', '0'], 'turned to our order');
     assert.deepStrictEqual([J([row({ p1: 'Anna Able', p2: 'Bea Brown', tour: 'WTA' })]).points, J([row({ p1: 'Anna Able', p2: 'Bea Brown', tour: 'WTA' })]).why], [null, 'other-match']);
     assert.strictEqual(J([row({ tour: 'WTA' })]).why, 'other-match', 'the same names on the other tour'); assert.strictEqual(J([row({ p1: 'A. Able', p2: 'B. Brown' })]).ok, true, 'an initial is the same person');
-    assert.deepStrictEqual([J([row({ t: new Date(now - 7200000).toISOString() })]).points, J([row({ t: new Date(now - 7200000).toISOString() })]).why], [null, 'old']); assert.strictEqual(J([row({ t: null })], sets).fresh, true, 'no stamp of its own: the time the feed was fetched stands in');
+    assert.deepStrictEqual([J([row({ t: new Date(now - 7200000).toISOString() })]).points, J([row({ t: new Date(now - 7200000).toISOString() })]).why], [null, 'old']); assert.deepStrictEqual([J([row({ t: null })], sets).fresh, J([row({ t: null })], sets).points, J([row({ t: null })], sets).why], [false, null, 'no-time'], 'no stamp of its own: a fresh fetch does not date the point (policy changed in the 420cb5b follow-up; this line used to assert the opposite)');
     assert.strictEqual(Core.pointsFor(m, [row({ t: null })], sets, now, null).points, null, 'and with no time at all there is no point score');
     assert.strictEqual(J([row(), row()]).why, 'two-rows'); assert.strictEqual(J([row({ games: [[4, 0], [6, 0]] })]).why, 'score', 'the first set the other way round'); assert.strictEqual(J([row()], null).points, null, 'no scoreboard to check it against');
     for (const f of ['lib/scan.js', 'worker/src/index.js', 'assets/app.js']) assert.ok(/[cC]ore\.pointsFor\(/.test(read(f)), f + ' does not use the shared rule');
@@ -325,7 +325,7 @@ const gate = () => { let open; let reached; const there = new Promise((r) => { r
     r = await play({ status: 'active' }); assert.strictEqual(r.n, 0, 'still trading on Kalshi: it only dropped off the list');
     r = await play({ status: 'inactive' }); assert.strictEqual(r.n, 0, 'paused is not over');
     r = await play({ status: 'finalized', result: 'yes' }); assert.deepStrictEqual([r.n, r.how, r.verified], [1, 'decided', true], 'a confirmed end still opens the entry: ' + JSON.stringify(r));
-    r = await play(null, 'live'); assert.deepStrictEqual([r.n, r.how, r.verified], [1, 'over', false], 'seen under way and then unlisted: opened, and marked as not confirmed by Kalshi');
+    r = await play(null, 'live'); assert.deepStrictEqual([r.n, r.unverified], [0, 1], 'seen under way and then unlisted, with no answer from Kalshi: nothing is opened, and it is counted (policy changed in the 420cb5b follow-up; this line used to expect one entry marked unverified): ' + JSON.stringify(r));
   });
 
   // ================================================================== the tennis cache
@@ -417,7 +417,7 @@ const gate = () => { let open; let reached; const there = new Promise((r) => { r
     // the evaluation: corrected games apart, and plans with no probability counted by their ending
     const base = (event, t, o) => Object.assign({ t, event, model: 0.61, market: 0.6, ask: 0.6, outcome: 1 }, o);
     let out = E.evaluate([base('e1', 10), base('e2', 100), base('e3', 200, { corrected: true }), base('e4', 300, { pit: false })], { split: 0.25 });
-    assert.deepStrictEqual([out.testScored, out.correctedGames && out.correctedGames.records, out.notPointInTime], [2, 1, 1], JSON.stringify([out.testScored, out.correctedGames, out.notPointInTime]));
+    assert.deepStrictEqual([out.testScored, out.correctedGames && out.correctedGames.records, out.notPointInTime, out.notPointInTimeScore && out.notPointInTimeScore.scored], [1, 1, 1, 1], JSON.stringify([out.testScored, out.correctedGames, out.notPointInTime])); // the record whose input is not point-in-time is scored apart (420cb5b follow-up; it used to be in the main figure, 2)
     const plan = (event, t, o) => Object.assign({ event, t, model: 0.61, entry: 0.6, status: 'settled', exit: 1, net: 38 }, o);
     out = E.evaluate([plan('early', 10), plan('later', 100), plan('flow', 200, { model: null, entry: 0.5, status: 'deadline', exit: 0.46, net: -6 })], { split: 0.5 });
     assert.deepStrictEqual([out.plans.endings, out.plans.withoutProbability, out.unreadable], [{ settled: 1, deadline: 1 }, { n: 1, endings: { deadline: 1 } }, 0], 'a plan with no probability was dropped as unreadable: ' + JSON.stringify([out.plans, out.unreadable]));

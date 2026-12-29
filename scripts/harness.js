@@ -9,12 +9,14 @@ const settle = async (n) => { for (let k = 0; k < (n || 8); k++) await turn(); }
 
 // ---------------------------------------------------------------- the logger, on a real SQLite database
 // S.app: what the app answers, by path. S.kalshi: Kalshi's markets, by ticker. S.pushes: every wake-up sent.
-// S.hooks: failBatch(list) / failRun(sql) to make the database fail once, onKalshi(url) to act while Kalshi is
+// S.hooks: failBatch(list) / failRun(sql) / failBind(sql, args) to make the database fail, onKalshi(url) to act while Kalshi is
 // answering, onPush(url) to hold a push open, kalshiFail(url) for a 503, omit(ticker) to leave one out of a good answer.
 async function logger(tag, opts) {
   const o = opts || {}; const db = new sqlite.DatabaseSync(':memory:'); const hooks = {};
   const st = (sql, args) => ({ bind: (...a) => st(sql, a), sql, first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
-  const DB = { prepare: (sql) => { const x = st(sql, []); if (hooks.failRun && hooks.failRun(sql)) { const boom = async () => { throw new Error('D1_ERROR: storage temporarily unavailable'); }; x.run = boom; x.first = boom; x.all = boom; x.bind = () => ({ run: boom, first: boom, all: boom, go: () => { throw new Error('D1_ERROR: storage temporarily unavailable'); }, sql }); } return x; },
+  // failBind(sql, args): fail one statement by what it is bound to (one key of the kv table, say), not only by its text
+  const bound = (sql, args) => { if (!(hooks.failBind && hooks.failBind(sql, args))) return st(sql, args); const boom = async () => { throw new Error('D1_ERROR: storage temporarily unavailable'); }; return { run: boom, first: boom, all: boom, go: () => { throw new Error('D1_ERROR: storage temporarily unavailable'); }, sql }; };
+  const DB = { prepare: (sql) => { const x = st(sql, []); x.bind = (...a) => bound(sql, a); if (hooks.failRun && hooks.failRun(sql)) { const boom = async () => { throw new Error('D1_ERROR: storage temporarily unavailable'); }; x.run = boom; x.first = boom; x.all = boom; x.bind = () => ({ run: boom, first: boom, all: boom, go: () => { throw new Error('D1_ERROR: storage temporarily unavailable'); }, sql }); } return x; },
     batch: async (list) => { if (hooks.failBatch && hooks.failBatch(list)) throw new Error('D1 batch failed'); db.exec('BEGIN'); try { const out = list.map((x) => x.go()); db.exec('COMMIT'); return out; } catch (e) { db.exec('ROLLBACK'); throw e; } } };
   const env = Object.assign({ APP_URL: 'https://app.test', DB }, o.env || {});
   const mod = await import(path.join(root, 'worker/src/index.js') + '?audit-' + tag); const worker = mod.default;

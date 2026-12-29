@@ -157,7 +157,7 @@ a.row:active { background: var(--idle-bg); }
 
 /* scoreboard cells, shared by rows and the match header */
 .players { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; column-gap: 12px; row-gap: 8px; align-items: center; }
-.players .name { min-width: 0; overflow-wrap: break-word; hyphens: auto; font: 600 18px/1.25 var(--body); } /* a name wraps between words, and only breaks inside one that is wider than its column */
+.players .name { min-width: 0; overflow-wrap: break-word; hyphens: manual; font: 600 18px/1.25 var(--body); } /* a name wraps between words, and only breaks inside one that is wider than its column. No automatic hyphenation: that splits a word that would have fitted on the next line */
 .players .name small { font: 500 12px var(--body); color: var(--muted); }
 .players .name small.at { margin-left: 4px; }
 .players .num { font: 700 17px/1 var(--body); min-width: 40px; }
@@ -172,6 +172,16 @@ a.row:active { background: var(--idle-bg); }
   .players .name { grid-column: 1 / -1; margin-top: 6px; overflow-wrap: normal; hyphens: manual; }
   .players .colhead:first-child { display: none; }
   .players .sets { justify-self: start; }
+}
+/* A browser with no container queries (before 2022) cannot measure the card, so it never got the layout above, and at
+   large text its names were back in a column a few letters wide. There the match header always uses the stacked
+   layout: it fits at every width and text size, and a name is never squeezed beside the numbers. */
+@supports not (container-type: inline-size) {
+  #dHead .players { grid-template-columns: minmax(0, 1fr) auto auto; row-gap: 4px; }
+  #dHead .players .name { grid-column: 1 / -1; margin-top: 6px; overflow-wrap: normal; }
+  #dHead .players .colhead:first-child { display: none; }
+  #dHead .players .sets { justify-self: start; }
+  .tabbar.act button.pri svg { display: none; } /* ...and the two action buttons go without their icons, as they do on a narrow bar, so "Track position" is not broken inside a word */
 }
 .sets { display: flex; gap: 4px; justify-content: flex-end; }
 .sets b { min-width: 22px; height: 24px; padding: 0 4px; display: grid; place-items: center; border-radius: 4px; font: 600 14px/1 var(--body); color: var(--muted); background: var(--idle-bg); }

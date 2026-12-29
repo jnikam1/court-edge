@@ -113,6 +113,51 @@ The matchup page and the Positions tab judge a sale the same way (`saleOf`): by 
 
 **Where things live.** On your device only: positions, alerts as you set them, watchlist, budget. On the logger: your push address (it is the key to your alerts there), your armed alerts and the record of ones you switched off (14 days), queued alerts (2 days), and the research history. Turning alerts off removes your address and alerts from the logger.
 
+## What the 420cb5b follow-up changed (December 28, 2026)
+
+**A button on the sheet is a market, not a row.** Each outcome button on the position sheet is made for one Kalshi ticker and keeps it while the sheet is open. Its label, its price and what a tap on it picks are worked out from that ticker against the matchup as the page has it at that moment, and the buttons keep their places. With a box in focus the sheet is updated in place, so the buttons are refreshed in place too, without taking the focus. A market that has left the list says so on its button and cannot be picked. Polymarket's own id for each outcome now travels from the server to the page, is stored with the position, and a holding is not priced from a different outcome of the same market.
+
+**A change behind the sheet is confirmed on its own.** When the fee, the terms or the quote change what Save would store, that is owed one confirmation. Typing in another box does not give it: the warning stays, the first Save shows the totals and stores nothing, and the second stores what was shown. If the change goes back before you do anything, nothing is owed. Contracts are whole numbers (1.9 is refused, not saved as 1). A sale is shown at the price that is stored, to a tenth of a cent when the bid is not on the cent grid.
+
+**A position's alerts are all of its alerts.** An alert reached while the app is open is marked reached on the phone, but the logger samples once a minute and may still have it armed. Selling, deleting or re-levelling a position now switches those off as well, and saving the target and stop leaves exactly one alert per level.
+
+**Removed means confirmed removed.** A removal is written down before the alert leaves the list: in the list of removals, or, when the device will not store that, on the alert itself, which then stays in Alerts as "Removing…" with nothing to tap. A failed look-up of the phone's subscription is not read as "not signed up", so nothing owed is thrown away. The page says an alert "is being switched off" or "being updated" until the logger has answered, then says so if it could not be reached, and shows what is still owed in Alerts. Owed removals are sent again when the app opens.
+
+**Turn off is two steps, and both are tracked.** The phone's push address is kept before the browser gives it up. Until the logger has confirmed the sign-off the panel says so, the button sends it again, and so does opening the app. A sign-off is never sent for the address the phone is using now.
+
+**An answer is about the sign-up it was sent for.** A "gone" from the push service, and a research choice, apply only to the sign-up they were issued for. If the phone has signed up again in the meantime they change nothing. `/status` replaces every error message in the run's note that is not the logger's own wording, wherever it sits.
+
+**Nothing shared stands in front of your own alerts.** The bookkeeping writes (`health`, `busy`, `board_t`) and the run's summary are inside the same fence as the rest of the shared work. A failed one is named on the run's note (`bookFailed`) and the personal price check still runs. An alert that runs out after four days with its market still open is "Expired after 4 days" and can be set again; "Market closed first" is only for a market that finished. When a phone reports what it showed and shared notes are still unshown, it is woken once more on the next run.
+
+**Injuries: off the report means not listed.** The app sends the logger every name the report lists for each team, not only the players worth a note. A player is cleared only when the team is covered and none of those names is his (the same full name, or the same surname with nothing in the first name against it). A player filed under another team's name makes that section clear nobody.
+
+**Tennis: when, and of which game.** A point score needs a time of its own; one from the future or with none is not used. A point score that came from the feed is checked again on the server against the score as it is at that request, so one collected in the previous game is not applied to the next. A list of matches older than 90 seconds is set aside whole by the logger, a tennis quote is dated by the tennis list, and a quote from before a paper trade was opened closes nothing. A scoreboard that says the match is not in play, or is over, gives no live estimate.
+
+**A print that cannot be read.** Every trade on a tape is read whole (its market, time, direction, size and price) by one function for games, UFC and tennis. One that cannot be read makes the tape unusable and both sides are withheld.
+
+**Wallets.** A fill is read whole or the wallet's window is unread: size, direction, market, outcome, a time that is not in the future, one name per outcome. An empty page that says there is more is followed. A holding has to say it is open, the two outcomes have to have different names, and the two reads of a market have to agree on each balance (within one share or a tenth). "Sold out" is said only when the balance is under a hundredth of a share; up to one share it is "under 1 share left".
+
+**UFC.** The next favourite is opened on paper only when the bout before it is shown to be over (Kalshi's result, or the scoreboard for the same two fighters) and its own market is open with an ask. A bout that leaves the list with no answer from Kalshi opens nothing, is counted (`unverifiedEnds`), and is asked about again each minute for 15 minutes. A scoreboard bout is the same bout only when both fighters match, first names included.
+
+**Timed exits come first, from all of them.** With more open paper trades than one run handles, the ones with an exit or sample due are selected before anything is cut, exits first, and what was due and could not be read is counted (`windows.notRead`).
+
+**Evidence.** A history row is written with "input not recorded yet" and marked once the input is written. A row whose input write failed is never scored. Exports are pooled by game before scoring, so overlapping exports give each minute once, on the latest result. Records from rows older than the input marker are scored apart.
+
+**Layout.** Names are not hyphenated by the browser. A browser without container queries always stacks the match header. A two-tap button (Delete, a sale of unknown size) is not redrawn between its taps.
+
+### Policies decided in this follow-up
+
+| Question | Policy |
+| --- | --- |
+| A point score with no time of its own | Not used, even from a feed fetched a second ago. (Reversed from the previous follow-up, which dated it by the fetch.) |
+| A bout seen under way that leaves the list with no confirmation | Nothing is opened. (Reversed: it used to open an entry marked unverified, which could be counted in the record.) |
+| More shared notes in a minute than a wake-up shows | Delivered later: three per wake-up, one more wake-up per run while any from the last 15 minutes are unshown. Not summarised. |
+| An alert older than four days on an open market | Retired as expired (`fired = -2`), no push, can be set again. `-1` still means the market finished. |
+| A wallet balance under one share | Under 0.01 of a share is nothing. From there to one share is a holding, worded "under 1 share left". |
+| The two reads of a wallet's market disagree | More than one share and more than a tenth apart: the alert is withheld. |
+| A holdings row with no condition id | Still accepted (unchanged). A row for a different market is refused. This is the earlier disputed check, kept as policy. |
+| A game export row from before inputs were recorded | Usable only for a game never corrected, marked, and scored apart from the main figures. |
+
 ## What the 1f3f333 follow-up changed (December 28, 2026)
 
 **The sheet is for the market that was picked.** A position sheet fixes its market when you pick it: the venue, the matchup, the Kalshi ticker, and on Polymarket the market's own id and the outcome's token. The page goes on refreshing behind the sheet and the sheet follows it, but if Polymarket has replaced the market for the matchup, nothing is suggested from the replacement and Save records nothing against it until you pick the outcome again. A fill you typed by hand is a record of something that already happened: it can still be saved, on the market you picked, after one more tap that says so.
@@ -165,7 +210,7 @@ These are choices, written down so they can be changed on purpose.
 | A wallet's holdings row with no market id on it | Taken as an answer to the question asked, which named one market. A row that names ANOTHER market makes the answer unusable. A row with no outcome or no balance does too |
 | The two reads of a wallet's holdings disagree about a market | Nothing is sent about that market, in either direction |
 | A title future and a match | Netted only when the match settles the title by itself. One dated NBA, NHL, MLB or WNBA game, or a title that says "Game 1", never does |
-| A UFC bout that leaves Kalshi's list | Kalshi is asked about it by name. Finished there: the next favourite is opened. Still trading there: nothing. No answer: opened only if the bout had been seen under way, and marked unverified |
+| A UFC bout that leaves Kalshi's list | Kalshi is asked about it by name. Finished there: the next favourite is opened. Still trading there: nothing. No answer: nothing is opened, and it is asked about again (changed in the 420cb5b follow-up; it used to open an entry marked unverified when the bout had been seen under way) |
 | A corrected game in an evaluation | Scored apart (`correctedGames`), in none of the main figures |
 | A Polymarket price for a tennis match that has not started | Comes from a list refreshed every five minutes, and now says how old it is. Past 90 seconds it is shown as an old price and not filled in |
 | Background tennis history | Off unless `TENNIS = "1"` |
@@ -181,6 +226,7 @@ Its push address (the key to its alerts there), its armed alerts and switch-off 
 - Schema changes are a numbered, append-only list (`MIGRATIONS`). The count applied is kept in `kv` (`schema`), so a start applies only what is new. Every change is an added column or table, so the previous logger build runs on the new schema unchanged: to roll back, redeploy the previous commit. Nothing needs to be undone in the database.
 - The page and the logger can be released in either order. A new page works with an old logger (unknown fields are ignored, research alerts simply stay as they were). An old page works with a new logger until that phone has loaded the new page once: from then on a request without a revision is refused, and the old tab shows the change as not saved.
 - A new logger with an old build of the app clears nobody from the injury report by absence, because the old build does not say which teams the report covers. Release the app first, or together.
+- The 420cb5b follow-up adds no column, table or index. It starts writing `gsnaps.pre_k = 0` on new rows (the previous build left it empty and reads either), and a new value, `-2`, in `rules.fired` for an alert that ran out: the previous logger and the previous page both treat any negative value as "not armed", so going back needs nothing undone. The app now sends `roster` in the games feed; a logger from before this ignores it, and this logger with an older app clears players on coverage alone, as before. Release the app first, or together.
 - The 1f3f333 follow-up adds three columns (`subs.gen`, `gsnaps.pre`, `gsnaps.pre_k`) and four indexes. The previous logger build runs on them unchanged. A sign-up made before it has no `gen`, which is treated as its own generation.
 - The earlier follow-up adds five columns and one table (`notes`). The previous logger build runs on them unchanged. One thing to know about going back: shared notes moved from one stored list to the `notes` table, so a note written by the new build in the minute before a rollback is not sent by the old one.
 - The deploy tools are named exactly: the two GitHub actions by commit, wrangler by version (`WRANGLER` in the workflow). Change them in a pull request.
@@ -188,7 +234,7 @@ Its push address (the key to its alerts there), its armed alerts and switch-off 
 
 ## Checks
 
-`npm test` runs `scripts/checks.js`, `scripts/review-checks.js`, `scripts/audit-checks.js`, `scripts/followup-checks.js` and `scripts/followup2-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
+`npm test` runs `scripts/checks.js`, `scripts/review-checks.js`, `scripts/audit-checks.js`, `scripts/followup-checks.js`, `scripts/followup2-checks.js` and `scripts/followup3-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
 
 ## Evidence
 

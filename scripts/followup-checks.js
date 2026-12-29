@@ -297,7 +297,7 @@ const scanOf = (S, alerts, o) => Object.assign({ asOf: new Date(S.clock).toISOSt
     assert.deepStrictEqual([Core.setsAgree([[6, 4], [0, 0]], [6, 0], [4, 0]), Core.setsAgree([[6, 4], [0, 0]], [4, 0], [6, 0])], [true, false]);
     if (!sqlite) return; const S = await logger('h6snap', { env: { EVERY: '1' } }); try { // the logger's own history row for the minute
       const mt = (o) => Object.assign({ event: 'KXATPMATCH-26DEC28AB', state: 'set2', a: { name: 'Arthur Able', bid: 0.49, ask: 0.51 }, b: { name: 'Bobby Brown', bid: 0.49, ask: 0.51 }, pm: { sets: [[6, 4], [0, 0]], price: [0.5, 0.5] } }, o);
-      const fd = (games) => ({ asOf: new Date(S.clock).toISOString(), matches: [{ k1: 'able', k2: 'brown', server: 1, points: ['0', '40'], games }] });
+      const fd = (games) => ({ asOf: new Date(S.clock).toISOString(), matches: [{ k1: 'able', k2: 'brown', server: 1, points: ['0', '40'], games, t: new Date(S.clock).toISOString() }] }); // the row says when it was true: one that does not is not used (420cb5b follow-up)
       S.app['/api/scan'] = { matches: [mt()] }; S.app['/api/feed'] = fd([[4, 0], [6, 0]]); await S.run();
       assert.deepStrictEqual([S.one('SELECT points FROM snaps').points, S.one('SELECT server FROM snaps').server], [null, null], 'a point feed at 4-6 was stored as trusted history beside a 6-4 scoreboard');
       S.app['/api/feed'] = fd([[6, 0], [4, 0]]); await S.run(); assert.strictEqual(S.one('SELECT points FROM snaps ORDER BY t DESC').points, '0-40');

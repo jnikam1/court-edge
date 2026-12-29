@@ -4,6 +4,9 @@ const LOGGER = 'https://court-edge-logger.jnikam1.workers.dev';
 // Which notes to show for one wake-up. This phone's own alerts (its price levels, its tests) come first, up to six.
 // Shared notes (whale adds, injuries) are the newest minute's, three at most. The logger only lists what this phone has
 // not yet shown, and is told what was shown afterwards, so nothing appears twice and what did not fit comes next time.
+// "Next time" does not wait for something else to happen: when this phone reports what it showed and shared notes of
+// the last 15 minutes are still unshown, the logger wakes it once more on its next run (see /ack there). A fourth
+// wallet note in one minute used to wait for a wake-up that nothing ever sent.
 function pick(all) {
   const seen = {}; const fresh = all.filter((n) => n && n.id && !seen[n.id] && (seen[n.id] = 1));
   const own = fresh.filter((n) => n.mine).slice(0, 6); const shared = fresh.filter((n) => !n.mine);

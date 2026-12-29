@@ -180,7 +180,8 @@
   //   people   both surnames match, and where both sources give a first name the first names agree as well;
   //   tour     the feed's row is not for the other tour (men's against women's), when both say;
   //   one row  exactly one row of the feed fits, not two;
-  //   time     the row is no older than POINT_MAX_MS, by the older of its own stamp and when the feed was fetched;
+  //   time     the row has a time of its own, not in the future, and is no older than POINT_MAX_MS by the older of
+  //            that time and when the feed was fetched;
   //   score    its games agree with the scoreboard on EVERY set. With no scoreboard to compare with there is no join.
   // Returns { ok, why, fresh, at, age, points, server, flip, row }; points and server are null unless all of it held.
   var POINT_MAX_MS = 150000;
@@ -202,11 +203,17 @@
     if (!fit.length) return no('other-match', named[0].q);
     if (fit.length > 1) return no('two-rows', fit[0].q);
     var x = fit[0].q, flip = fit[0].flip;
-    var own = stampMs(x.t), got = stampMs(fetched); var at = own !== null && got !== null ? Math.min(own, got) : own !== null ? own : got;
+    // When the point score was true is the feed's OWN time for that row. When the feed was fetched only bounds it from
+    // above (the answer cannot be newer than its fetch), so the older of the two is used, and a row with no time of its
+    // own has no time: a fetch a second ago says nothing about how long the provider had been showing that score. A
+    // row stamped more than a minute AHEAD of now is not from the future, it is wrong, and it is not used either.
+    // (Dated by the fetch alone, and with a future stamp cut down to the fetch time, both were taken as current.)
+    var own = stampMs(x.t), got = stampMs(fetched); var ahead = own !== null && own - nowMs > 60000;
+    var at = own === null || ahead ? null : got !== null ? Math.min(own, got) : own;
     var age = at === null ? null : nowMs - at; var fresh = age !== null && age <= POINT_MAX_MS && age > -60000;
     var g = Array.isArray(x.games) ? x.games : []; var ga = flip ? g[1] : g[0], gb = flip ? g[0] : g[1];
     var agree = setsAgree(sets, ga, gb);
-    var out = { ok: agree, why: !agree ? (Array.isArray(sets) && sets.length ? 'score' : 'no-score') : !fresh ? (age === null ? 'no-time' : 'old') : null, fresh: fresh, at: at === null ? null : Math.floor(at / 1000), age: age === null ? null : Math.round(age / 1000), points: null, server: null, flip: flip, row: x };
+    var out = { ok: agree, why: !agree ? (Array.isArray(sets) && sets.length ? 'score' : 'no-score') : !fresh ? (ahead ? 'future' : age === null ? 'no-time' : 'old') : null, fresh: fresh, at: at === null ? null : Math.floor(at / 1000), age: age === null ? null : Math.round(age / 1000), points: null, server: null, flip: flip, row: x };
     if (agree && fresh) { out.points = Array.isArray(x.points) && x.points.length === 2 ? (flip ? [x.points[1], x.points[0]] : [x.points[0], x.points[1]]) : null; out.server = x.server === 1 || x.server === 2 ? ((x.server === 1) !== flip ? 'a' : 'b') : null; }
     return out;
   }
@@ -232,11 +239,12 @@
   // notification at all. tell is false for a market maker's fill (or a wallet that loses over its life), a hedge, and a
   // trim of the lighter side. A sale is known from the fills; when what is left could not be read, the note says so
   // and never says "nothing left". money: a function that formats dollars (each caller has its own).
+  var WALLET_DUST = 0.01; // shares. Under this a wallet's balance is rounding, and it holds nothing; from here up to one share it still holds something
   function whaleNote(a, money) {
     var k = money || function (x) { return '$' + Math.round(x / 1000) + 'k'; }; var c = function (x) { return Math.round(x * 100) + '¢'; };
     var maker = !!(a.maker && a.maker.is); var where = a.title + (a.cat ? ' (' + a.cat + ')' : '');
     if (a.sell) {
-      var left = a.kind === 'switch' ? ', bought ' + k(a.bought) + ' of ' + a.to : a.heldShares === null || a.heldShares === undefined ? '. What it still holds could not be read' : a.left ? ', still holds ' + k(a.left) : a.kind === 'exit' ? ', nothing left' : '';
+      var left = a.kind === 'switch' ? ', bought ' + k(a.bought) + ' of ' + a.to : a.heldShares === null || a.heldShares === undefined ? '. What it still holds could not be read' : a.dust ? ', under 1 share left' : a.left ? ', still holds ' + k(a.left) : a.kind === 'exit' ? ', nothing left' : '';
       return { tell: !maker, sell: true, title: a.whale + (a.kind === 'switch' ? ' switched from ' + a.outcome + ' to ' + a.to : a.kind === 'exit' ? ' sold out of ' + a.outcome : ' sold ' + k(a.sold) + ' of ' + a.outcome),
         body: where + '. Sold ' + k(a.sold) + (a.price ? ' at ' + c(a.price) : '') + left + '.' };
     }
@@ -247,7 +255,7 @@
       body: where + '. Bought at ' + c(a.paid) + ', stake now ' + k(a.stake) + '.' };
   }
 
-  return { POINT_MAX_MS: POINT_MAX_MS, pointsFor: pointsFor, lastKey: lastKey, sameFirst: sameFirst, tourKind: tourKind, takerYes: takerYes, marketOver: marketOver, marketOpen: marketOpen, MODEL_VERSION: MODEL_VERSION, clockOk: clockOk, stampMs: stampMs, outcome: outcome, setsAgree: setsAgree, whaleNote: whaleNote, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
+  return { WALLET_DUST: WALLET_DUST, POINT_MAX_MS: POINT_MAX_MS, pointsFor: pointsFor, nameParts: nameParts, lastKey: lastKey, sameFirst: sameFirst, tourKind: tourKind, takerYes: takerYes, marketOver: marketOver, marketOpen: marketOpen, MODEL_VERSION: MODEL_VERSION, clockOk: clockOk, stampMs: stampMs, outcome: outcome, setsAgree: setsAgree, whaleNote: whaleNote, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
     sideOf: sideOf, sellable: sellable, buyable: buyable, entry: entry, onCent: onCent, FEES: FEES, feeMult: feeMult, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor, sellNow: sellNow,
     QUOTE_MAX_MS: 90000 }; // how old a quote may be and still be acted on, in the page and everywhere else
 });

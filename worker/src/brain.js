@@ -237,7 +237,10 @@ export function manage(sig, q, now, opt) {
   if (q && (q.result === 'yes' || q.result === 'no')) return done('settled', q.result === 'yes' ? 1 : 0);
   if (q && q.result === 'scalar' && num(q.settle) !== null) return done('settled', q.settle); // a draw or no contest: the exchange pays a set amount, usually 50¢
   const at = q && num(q.at) !== null ? q.at : now;
-  const sell = q ? core.sellable({ bid: q.bid, ask: q.ask, size: q.size, at }, now, SAMPLE_TOL) : { ok: false, why: 'missing' };
+  // A quote read BEFORE the trade was opened is not an observation of the trade. It cannot fill a sample, reach the
+  // target or close anything: it is treated as no quote, and the window it would have filled is left to be recorded
+  // as missed. (A bid from before the entry was booked as the target being hit.)
+  const sell = q && at < sig.t ? { ok: false, why: 'before' } : q ? core.sellable({ bid: q.bid, ask: q.ask, size: q.size, at }, now, SAMPLE_TOL) : { ok: false, why: 'missing' };
   // A bid whose size is not known is a mark, not a sale: it moves "last", the high and the low, and nothing else. Every
   // price that is booked (a sample, a target, a stop, a timed exit) needs contracts known to be behind it. The one
   // exception is a whale add, which follows Polymarket's price and is reported as a mark-out.

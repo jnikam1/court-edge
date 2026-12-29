@@ -105,8 +105,25 @@ function split(rows, share) {
 // games: what /games?event=... returns ({ snaps, pregame }), or a list of those.
 function fromGames(games) {
   const out = []; const list = Array.isArray(games) ? games : [games];
+  // Exports are put together BY GAME before anything is scored. Two exports of one game overlap (the second was taken
+  // later and has everything the first had, plus what happened since): scored one after the other, the same minute
+  // was a record in each, and when the result had been corrected between them the same decision was graded as a win
+  // in one and a loss in the other. So the rows of a game are pooled, one row per logger minute, and the game is
+  // resolved once. Where two exports hold the same minute and differ, the row from the later export stands (later:
+  // the one whose newest row is newest). The pregame record with the latest change stands the same way.
+  const pool = new Map();
   for (const g of list) {
-    const snaps = ((g && g.snaps) || []).filter((r) => r && r.event); const pre = (g && g.pregame) || null; if (!snaps.length) continue;
+    const rows = ((g && g.snaps) || []).filter((r) => r && r.event); if (!rows.length) continue;
+    const newest = Math.max(...rows.map((r) => timeOf(r.t) || 0));
+    for (const r of rows) { let G = pool.get(r.event); if (!G) pool.set(r.event, G = { rows: new Map(), pregame: null, preAt: -1, clash: 0 });
+      const k = String(r.t); const had = G.rows.get(k);
+      if (had && JSON.stringify(had.r) !== JSON.stringify(r)) G.clash++;
+      if (!had || newest >= had.newest) G.rows.set(k, { r, newest }); }
+    const pg = g && g.pregame; if (pg && pg.event && pool.has(pg.event)) { const G = pool.get(pg.event); const at = Math.max(timeOf(pg.fixed) || 0, newest); if (at >= G.preAt) { G.pregame = pg; G.preAt = at; } }
+  }
+  for (const G of pool.values()) {
+    const g = { snaps: [...G.rows.values()].map((x) => x.r), pregame: G.pregame };
+    const snaps = g.snaps; const pre = g.pregame || null; if (!snaps.length) continue;
     const ref = (pre && pre.ticker) || snaps[0].a_ticker || null; // the market every record of this game is about
     // A row turned to that market: its prices, its score, and the pre-game chance the model was given that minute.
     const turned = (r) => (!ref || !r.a_ticker || r.a_ticker === ref ? r : r.b_ticker === ref ? Object.assign({}, r, { a_bid: r.b_bid, a_ask: r.b_ask, a_score: r.b_score, b_score: r.a_score, pre: typeof r.pre === 'number' ? Math.round((1 - r.pre) * 1000) / 1000 : r.pre }) : null);
@@ -123,18 +140,24 @@ function fromGames(games) {
       // and the app keeps its answer for a few seconds): the second row is the same observation, not a second decision.
       const t = timeOf(r.src) || timeOf(r.t); if (t === null || seenAt.has(t)) continue; seenAt.add(t);
       // The pre-game chance is the one the model HAD that minute, written on the row by the logger (pre, pre_k = 1).
-      // A minute in which it had none gives no record. Only rows from before the logger kept this fall back to the
-      // pregame table, and only for a game whose figure was never corrected: a corrected figure read back onto
+      // A minute in which it had none gives no record. pre_k = 0 is a row from a build that records the input whose
+      // input never got written (the write failed): what the model had is not known, and the row gives no record. It
+      // is never filled in from the pregame table. Only rows from BEFORE the logger kept this (pre_k empty) fall back
+      // to that table, and only for a game whose figure was never corrected: a corrected figure read back onto
       // earlier minutes rewrote a 69.6% decision as 30.4%. Those records are marked (pit false): the input is the
-      // one that stands now, which is not proof of what was known then.
+      // one that stands now, which is not proof of what was known then, and they are scored apart (see evaluate).
       const kept = r.pre_k === 1; let p0 = null;
+      if (r.pre_k === 0) continue;
       if (kept) p0 = typeof r.pre === 'number' && r.pre > 0 && r.pre < 1 ? r.pre : null;
       else if (pre && !corrected && pre.p > 0 && pre.p < 1) p0 = pre.p;
       if (p0 === null) continue;
       const model = core.winProb(r.lg, p0, r.a_score - r.b_score, r.period, r.clock); const q = core.buyable({ bid: r.a_bid, ask: r.a_ask });
       if (model === null || !q.ok || !(r.a_bid > 0) || r.a_ask - r.a_bid > 0.1 + 1e-9) continue; // no estimate (an impossible clock, say), or no two-sided price to compare it with
       const rec = { t, event: r.event, model, market: Math.round((r.a_bid + r.a_ask) * 500) / 1000, ask: r.a_ask, outcome, eligible: false };
-      if (corrected) rec.corrected = true; if (!kept) rec.pit = false; out.push(rec);
+      // v: the model these numbers were worked out with. Every record of one run has the same one (they are computed
+      // here, by this checkout's model, not read from the export), so a game minute is one record per run, whatever
+      // number of exports it appears in.
+      rec.v = core.MODEL_VERSION; if (corrected) rec.corrected = true; if (!kept) rec.pit = false; out.push(rec);
     }
   }
   return out;
@@ -162,7 +185,9 @@ function evaluate(input, opts) {
   const sp = split(rows, o.split); const kept = sp.test.filter((r) => !r.flagged); // a record the logger marked as opened from a wrong input is in no score
   // The probability scores are for records that HAVE a probability, from games whose input was never corrected.
   // A plan with no probability is counted with the plans below; a corrected game is scored on its own (correctedGames).
-  const probs = kept.filter((r) => !r.noModel); const clean = probs.filter((r) => !r.corrected); const redone = probs.filter((r) => r.corrected);
+  // ...and whose input is known to be the one the model had at the time. Records whose input is the figure on record
+  // NOW (pit false: rows from before inputs were written down) are scored apart as well (notPointInTime).
+  const probs = kept.filter((r) => !r.noModel); const clean = probs.filter((r) => !r.corrected && r.pit !== false); const redone = probs.filter((r) => r.corrected); const loosely = probs.filter((r) => !r.corrected && r.pit === false);
   const scored = clean.filter((r) => r.outcome !== null); const bets = scored.filter((r) => r.eligible && r.ask !== null);
   const events = new Set(scored.map((r) => r.event)).size;
   const out = { records: rows.length, unreadable: skipped, events: sp.events, trainRecords: sp.train.length, testRecords: sp.test.length, testFrom: sp.cutAt, testScored: scored.length, testEvents: events,
@@ -173,8 +198,9 @@ function evaluate(input, opts) {
   if (redone.length) { const rs = redone.filter((r) => r.outcome !== null);
     out.correctedGames = { events: new Set(redone.map((r) => r.event)).size, records: redone.length, scored: rs.length, model: rs.length ? { brier: r4(brier(rs, 'model')) } : null, market: rs.length ? { brier: r4(brier(rs, 'market')) } : null,
       note: 'Each record uses the pre-game figure the model had at that minute, so records from before the correction carry the figure that was later replaced. Reported apart: they measure a wrong input as much as the model.' }; }
-  const loose = clean.filter((r) => r.pit === false).length;
-  if (loose) { out.notPointInTime = loose; out.warnings.push(loose + ' held-out ' + (loose === 1 ? 'record is' : 'records are') + ' from rows logged before the model\'s input was written down each minute. Their pre-game figure is the one on record now, which is not proof of what was known then.'); }
+  const loose = loosely.length;
+  if (loose) { const ls = loosely.filter((r) => r.outcome !== null); out.notPointInTime = loose; out.notPointInTimeScore = ls.length ? { scored: ls.length, model: { brier: r4(brier(ls, 'model')) }, market: { brier: r4(brier(ls, 'market')) } } : null;
+    out.warnings.push(loose + ' held-out ' + (loose === 1 ? 'record is' : 'records are') + ' from rows logged before the model\'s input was written down each minute. Their pre-game figure is the one on record now, which is not proof of what was known then, so they are in none of the main figures.'); }
   // The paper plans themselves, apart from the probability scores: how each ended and what it returned under the
   // logger's own fill rules. Counted from held-out records that carry the logger's result (net).
   const plans = kept.filter((r) => r.status !== undefined && r.net !== null && r.status !== 'open' && r.status !== 'void' && r.status !== 'missed');
