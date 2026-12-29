@@ -117,6 +117,13 @@ table.gt th, table.gt td { text-align: left; padding: 8px 8px 8px 0; border-top:
 table.gt thead th { border-top: 0; color: var(--muted); font-size: 13px; font-weight: 600; padding-top: 0; }
 table.gt tbody th { font-weight: 600; }
 table.gt.quote th { width: 42%; }
+table.gt.ou th, table.gt.ex th { width: 34%; }
+ul.scope { margin: 6px 0 0; padding: 0; list-style: none; font-size: 14px; }
+ul.scope li { padding: 8px 0; border-top: 1px solid var(--line); }
+.rule-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.wsec { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+.wsec h4 { margin: 0 0 4px; font-size: 14px; font-weight: 700; }
+.wsec .scn-say { margin: 4px 0; }
 
 .ppl-h { display: flex; align-items: baseline; gap: 8px; margin-top: 8px; }
 .ppl-u { font-size: 13px; color: var(--muted); font-weight: 600; padding-top: 8px; }

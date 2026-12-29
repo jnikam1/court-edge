@@ -119,7 +119,12 @@
   var W = store('ce-watch', {});                       // saved matches: event -> { t, title }
   var R = store('ce-rules', []); if (!Array.isArray(R)) R = [];   // price alerts
   var mine = 0;                                        // price alerts that fired and have not been looked at
-  function toggleWatch(ev, title) { if (W[ev]) delete W[ev]; else W[ev] = { t: nowS(), title: title }; keep('ce-watch', W); }
+  // The saved list is one record shared by every tab, and each tab keeps a copy. A change is made to what is STORED
+  // at the moment of the tap, not to this tab's copy: a tab open since the morning used to write its morning list
+  // back, and every game saved in another tab since was gone. freshW: take the stored list (when it can be read as
+  // one) in place of the copy. A change the device does not keep is undone on screen and said.
+  function freshW() { var raw; try { raw = localStorage.getItem('ce-watch'); } catch (e) { return false; } if (raw === null) { W = {}; return true; } try { var v = JSON.parse(raw); if (v && typeof v === 'object' && !Array.isArray(v)) { W = v; return true; } } catch (e) { /* not a list: this tab's copy stands */ } return false; }
+  function toggleWatch(ev, title) { freshW(); var was = W[ev]; if (was) delete W[ev]; else W[ev] = { t: nowS(), title: title }; if (!keep('ce-watch', W)) { if (was) W[ev] = was; else delete W[ev]; say('Not saved', STORE_FAIL); } }
   var openRules = function (ev) { freshR(); return R.filter(function (r) { return !r.fired && !r.paused && !r.retire && (!ev || r.event === ev); }); };
   var G = {}; try { G = JSON.parse(localStorage.getItem('ce-rules-gone') || '{}') || {}; } catch (e) { G = {}; } if (typeof G !== 'object' || Array.isArray(G)) G = {}; // alerts removed here that the logger has not yet confirmed removing: id -> { rev, t }
   // Every tab of the app shares this storage, and a tab left open keeps its own copy in memory. So before this tab reads
@@ -787,6 +792,7 @@
 
   // ---------- watchlist ----------
   function loadWatch() {
+    freshW(); // what is saved now, whichever tab saved it
     var evs = Object.keys(W); var box = $('waList');
     if (!evs.length) { box.replaceChildren(el('div', 'empty', 'Nothing saved yet. Tap the bookmark on any match in Discover and it stays here until you remove it.')); $('waStatus').textContent = 'Matches you saved with the bookmark.'; return; }
     quotes(evs).then(function (by) {
@@ -842,7 +848,10 @@
     if (Dk && live && m.state !== 'closing') { var fl = Dk.tennisFlags(m, f); if (fl.length) { ctx = ctx || el('div', 'ctx'); fl.forEach(function (x) { ctx.appendChild(x); }); } } // break point, tie-break, new set: only what the point score itself establishes
     return wrapCard(matchRow(m, { chg: Dk ? Dk.cardChange(m, 'tennis') : null, lg: m.tournament || m.tourLabel || m.tour || 'Tennis', st: st, live: live && m.state !== 'closing', cells: cells, srv: f ? f.server : null, sub: !sets && m.set1 && m.set1.winner ? [m.set1.winner === 'a' ? 'won set 1' : '', m.set1.winner === 'b' ? 'won set 1' : ''] : null, ctx: ctx }), m);
   }
+  // A game that is off its normal course says so, in place of a clock or a start time.
+  var HALT_WORD = { postponed: 'Postponed', canceled: 'Cancelled', suspended: 'Suspended', delayed: 'Delayed', forfeit: 'Forfeit' };
   function gState(m) {
+    if (m.halt && HALT_WORD[m.halt]) return HALT_WORD[m.halt] + (m.halt === 'suspended' || m.halt === 'delayed' ? (m.text && !new RegExp(m.halt, 'i').test(m.text) ? ' · ' + m.text : '') : '');
     if (m.league === 'ufc' && m.state === 'upcoming') return m.nearCertain ? 'Priced as decided, not confirmed' : m.when || 'Upcoming'; // a 97c bid is a price: the bout is over when Kalshi or the scoreboard says so
     if (m.state === 'live') return m.text || 'In play';
     if (m.state === 'closing') return 'Final · settling';
@@ -853,7 +862,7 @@
     var cells = ['a', 'b'].map(function (k) { var x = el('span', 'sets'); var p = m[k], o = m[k === 'a' ? 'b' : 'a']; if (on && has(p.score)) x.appendChild(el('b', 'sc ' + (m.state === 'closing' ? (p.score > o.score ? 'w' : '') : 'cur'), String(p.score))); return x; });
     var ctx = el('div', 'ctx'); var gap = m.gap && m.gap.edge >= 0.03 && m.state === 'upcoming';
     if (gap) add(ctx, el('b', '', 'Gap '), document.createTextNode(m[m.gap.side].name + ' at ' + cents(m.gap.ask) + ', ' + m.book.name + ' fair ' + cents(m.gap.fair) + '. '));
-    else if (on && m.sit && m.sit.text) ctx.appendChild(document.createTextNode(m.sit.text + ' '));
+    else if (on && !m.halt && m.sit && m.sit.text) ctx.appendChild(document.createTextNode(m.sit.text + ' ')); // (a down and distance is for a game being played)
     else if (m.blurb) ctx.appendChild(document.createTextNode(m.blurb + ' '));
     else if (!on && m.book && has(m.book.a)) ctx.appendChild(document.createTextNode(m.book.name + ' fair ' + cents(m.book.a) + ' / ' + cents(m.book.b) + (m.book.text ? ' · ' + m.book.text : '') + ' '));
     var inj = []; ['a', 'b'].forEach(function (k) { ((m.inj && m.inj[k]) || []).forEach(function (i) { inj.push(last(i.name) + ' ' + i.tag.toLowerCase()); }); });
@@ -863,9 +872,9 @@
     if (Dk && m.state === 'live') { var sitEl = Dk.situation(m, sport); if (sitEl) { ctx.replaceChildren(sitEl); if (inj.length) { ctx.appendChild(document.createTextNode(' ')); ctx.appendChild(el('span', 'inj', inj.slice(0, 2).join(', '))); } } var tr = Dk.trend(m, sport); if (tr) { ctx.appendChild(document.createTextNode(' ')); ctx.appendChild(tr); } }
     if (!m.event) { // on the scoreboard, with no Kalshi market: a game all the same. No price, no alert, nothing to save.
       ctx.appendChild(el('span', 'nomkt', (ctx.childNodes.length ? ' · ' : '') + 'Not listed on Kalshi'));
-      var plain = el('div', 'cw'); plain.appendChild(matchRow(m, { href: hrefOf(m) || '#', chg: chg, lg: (m.league === 'nba' ? 'NBA' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: m.state === 'final' ? 'Final' : gState(m), live: m.state === 'live', cells: cells, sub: [m.a.record || '', [m.b.record, 'home'].filter(Boolean).join(' · ')], ctx: ctx })); return plain;
+      var plain = el('div', 'cw'); plain.appendChild(matchRow(m, { href: hrefOf(m) || '#', chg: chg, lg: (m.league === 'nba' ? 'NBA' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: m.state === 'final' && !m.halt ? 'Final' : gState(m), live: m.state === 'live' && !m.halt, cells: cells, sub: [m.a.record || '', [m.b.record, 'home'].filter(Boolean).join(' · ')], ctx: ctx })); return plain;
     }
-    return wrapCard(matchRow(m, { href: hrefOf(m), chg: chg, lg: (m.league === 'nba' ? 'NBA' : m.league === 'ufc' ? 'UFC' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: gState(m), live: m.state === 'live', cells: cells, sub: [m.a.record || '', [m.b.record, m.league === 'ufc' ? null : 'home'].filter(Boolean).join(' · ')], ctx: ctx.childNodes.length ? ctx : null }), m);
+    return wrapCard(matchRow(m, { href: hrefOf(m), chg: chg, lg: (m.league === 'nba' ? 'NBA' : m.league === 'ufc' ? 'UFC' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: gState(m), live: m.state === 'live' && !m.halt, cells: cells, sub: [m.a.record || '', [m.b.record, m.league === 'ufc' ? null : 'home'].filter(Boolean).join(' · ')], ctx: ctx.childNodes.length ? ctx : null }), m); // (no "live" dot on a game that is stopped)
   }
   function gameGrid(m) { // the larger scoreboard on a game's own page
     var g = el('div', 'players'); var on = m.state !== 'upcoming';
@@ -938,6 +947,7 @@
     // list). With the desk loaded they are ordered by what matters: saved games first, then games with a confirmed
     // change (a new leader, a turnover, a team inside the 20, a status change), then the rest, each group by start
     // time. While someone is touching the list nothing already on it moves.
+    if (typeof freshW === 'function') freshW(); // saved games first means saved in any tab
     var Dk = typeof Desk !== 'undefined' ? Desk : null; var Gm = typeof Game !== 'undefined' ? Game : null; var hrefOf = typeof deskHref === 'function' ? deskHref : function () { return null; }; var saved = typeof W !== 'undefined' && W ? W : {};
     var live = rows.filter(function (r) { return r.live && (Dk || !r.gap); });
     if (Dk && Gm) {
@@ -1090,16 +1100,26 @@
       box.appendChild(el('div', 'sub', title)); var kv = el('div', 'kv');
       add(kv, el('span', 'k', ''), el('span', 'h', 'Kalshi bid / ask'), el('span', 'h', set.book + ' fair'));
       set.rows.forEach(function (r) {
-        add(kv, el('span', 'k', label(r.strike)), el('span', 'num', cents(r.bid) + ' / ' + cents(r.ask)), el('span', 'num', has(r.fair) ? cents(r.fair) : '–'));
-        if (r.gap) flagged.push(label(r.strike) + ': ' + (r.gap.side === 'yes' ? 'Yes' : 'No') + ' at ' + cents(r.gap.at) + ' is ' + c1(r.gap.edge) + ' under the sportsbook price after the fee.');
+        add(kv, el('span', 'k', label(r)), el('span', 'num', cents(r.bid) + ' / ' + cents(r.ask)), el('span', 'num', has(r.fair) ? cents(r.fair) : r.noFair === 'push' ? 'not the same bet' : '–'));
+        if (r.gap) flagged.push(label(r) + ': ' + (r.gap.side === 'yes' ? 'Yes' : 'No') + ' at ' + cents(r.gap.at) + ' is ' + c1(r.gap.edge) + ' under the sportsbook price after the fee.');
       });
       box.appendChild(kv);
     };
-    if (L.spread) table('Spread', L.spread, function (x) { return L.spread.team + ' by more than ' + x; });
-    if (L.total) table('Total points', L.total, function (x) { return 'Over ' + x; });
+    // How each contract reads its strike comes from Kalshi's own field (kind). At a half point there is only one
+    // reading. At a whole number "more than 3" and "3 or more" are different contracts, and when the list does not say
+    // which this one is, the label says that instead of picking one (every contract used to be labelled "by more than").
+    var wholeN = function (x) { return Math.abs(x - Math.round(x)) < 1e-9; }; var unsaid = false; var pushes = false;
+    var spreadLabel = function (r) { var x = r.strike; if (!wholeN(x) || r.kind === 'strict') return L.spread.team + ' by more than ' + x; if (r.kind === 'inclusive') return L.spread.team + ' by ' + x + ' or more'; unsaid = true; return L.spread.team + ', strike ' + x + '*'; };
+    var totalLabel = function (r) { var x = r.strike; if (!wholeN(x) || r.kind === 'strict') return 'Over ' + x; if (r.kind === 'inclusive') return x + ' or more'; unsaid = true; return 'Total, strike ' + x + '*'; };
+    [L.spread, L.total].forEach(function (set) { if (set) set.rows.forEach(function (r) { if (r.noFair === 'push') pushes = true; }); });
+    if (L.spread) table('Spread', L.spread, spreadLabel);
+    if (L.total) table('Total points', L.total, totalLabel);
     if (!L.spread && !L.total) { box.appendChild(el('div', 'small', d.book ? 'No Kalshi spread or total markets found for this game.' : 'No sportsbook line yet, so nothing to line the Kalshi spread and total markets up against.')); return; }
     if (flagged.length) { var v = el('div', 'verdict lean'); add(v, el('b', 't', 'Off the sportsbook line')); var ul = el('ul'); flagged.forEach(function (t) { ul.appendChild(el('li', '', t)); }); v.appendChild(ul); box.appendChild(v); }
     if (L.stale) box.appendChild(el('div', 'small', 'In play, the only sportsbook number available is the closing line, so no comparison or gap is shown.'));
+    if (pushes) box.appendChild(el('div', 'small', 'Not the same bet: on a whole-number line a sportsbook refunds both sides when the result lands exactly on it, and a yes or no contract pays one of them. The sportsbook price is not the chance of that contract, so no comparison or gap is shown for it.'));
+    if (unsaid) box.appendChild(el('div', 'small', '* Kalshi\'s list did not say whether landing exactly on this strike counts as Yes. Read the contract\'s rules before treating it as "more than" or "or more".'));
+    box.appendChild(el('div', 'small', 'A yes or no contract has no push. Whether overtime counts, and what a contract pays if the game is level, postponed or not completed, are in its own rules on Kalshi: nothing about them is assumed here.'));
     box.appendChild(el('div', 'small', 'The sportsbook price is only shown on the line it actually quotes. Spreads and totals trade less than the winner market, so they follow news more slowly. A gap of 3¢ or more after the fee is flagged.'));
   }
   function gStrength(d) {
@@ -1520,7 +1540,10 @@
     act(rows, 'Their latest trades anywhere', function () { sheetProfile(b.w, w.name, menu, true); });
     act(rows, 'Open the event on Polymarket', null, 'https://polymarket.com/event/' + encodeURIComponent(b.slug));
     act(rows, 'Open their Polymarket profile', null, 'https://polymarket.com/profile/' + b.w);
-    act(rows, pins[b.cond] ? 'Unpin this market' : 'Pin this market', function () { if (pins[b.cond]) delete pins[b.cond]; else pins[b.cond] = 1; try { localStorage.setItem('ce-pins', JSON.stringify(pins)); } catch (e) {} renderWhales(); openSheet(b, d); });
+    act(rows, pins[b.cond] ? 'Unpin this market' : 'Pin this market', function () {
+      // (the pins as they are stored now, not as this tab remembers them: see freshW)
+      try { var now0 = JSON.parse(localStorage.getItem('ce-pins') || '{}'); if (now0 && typeof now0 === 'object' && !Array.isArray(now0)) pins = now0; } catch (e) { /* this tab's copy stands */ }
+      if (pins[b.cond]) delete pins[b.cond]; else pins[b.cond] = 1; try { localStorage.setItem('ce-pins', JSON.stringify(pins)); } catch (e) {} renderWhales(); openSheet(b, d); });
     act(rows, 'Copy wallet address', function (ev) { var t = ev.currentTarget.firstChild; var done = function () { t.textContent = 'Copied ' + b.w.slice(0, 8) + '…'; }; if (navigator.clipboard) navigator.clipboard.writeText(b.w).then(done, function () { t.textContent = b.w; }); else t.textContent = b.w; });
     box.appendChild(rows);
     var cl = el('button', 'go', 'Close'); cl.type = 'button'; cl.addEventListener('click', closeSheet); box.appendChild(cl);
@@ -1700,6 +1723,7 @@
       show('gameView'); if (!document.body.classList.contains('split')) window.scrollTo(0, 0);
       Desk.open(decodeURIComponent(gm[1]), { get: get,
         alertsFor: function (tk) { return R.filter(function (r) { return r.ticker === tk; }).map(function (r) { return { text: (r.fired ? 'reached ' : 'set at ') + pe(r.price) + (r.fired && r.hit ? ', bid ' + pe(r.hit) + ' when it was reached' : '') }; }); },
+        wallets: function () { return al.data || null; }, // the wallet scan this page already asks for every minute: the desk makes no request of its own for it
         carry: function (tk, ev) { cs.want = tk ? { tk: tk, ev: ev } : null; } }); // the team picked on the desk is the team picked on its market page
       if (document.body.classList.contains('split')) { drawFilters(); renderDiscover(); loadDiscover(); }
       badge(); return; }
@@ -2414,12 +2438,16 @@
     if (!pu.url || (al.gAt && Date.now() - al.gAt < 300000)) return; al.gAt = Date.now();
     lg('/brief').then(function (d) { var m = {}; (d.whales || []).forEach(function (w) { m[w.whale + '|' + w.cat] = w; }); al.grades = m; if (al.data && location.hash === '#alerts') renderAlerts(); }).catch(function () {});
   }
+  // The window the scan covers, in words, and a wallet's net change in shares over it. Recent buying, the change in
+  // shares and what is held now are three figures on a card, and each is labelled as what it is.
+  function scanWindow() { var m = al.data && has(al.data.minutes) ? al.data.minutes : 180; return m % 60 === 0 ? (m / 60 === 1 ? 'hour' : m / 60 + ' hours') : m + ' minutes'; }
+  function shareChange(a) { return has(a.shares) ? (a.shares > 0 ? '+' : a.shares < 0 ? '−' : '') + Math.abs(Math.round(a.shares)).toLocaleString() + ' shares' : null; }
   function alertCard0(a) {
     var c = el('button', 'bet'); c.type = 'button';
     var who = el('div', 'who'); add(who, el('b', '', a.whale), el('span', '', ago(a.last)));
     if (a.sell) { // a strong wallet getting out, cutting back, or changing sides
       add(c, who, el('div', 'bet-t', a.kind === 'switch' ? 'Switched from ' + a.outcome + ' to ' + a.to : a.kind === 'exit' ? 'Sold out of ' + a.outcome : 'Sold ' + usd(a.sold) + ' of ' + a.outcome), el('div', 'sub', a.title),
-        trio([['Sold', usd(a.sold)], ['Sold at', has(a.price) ? cents(a.price) : '–'], [a.kind === 'switch' ? 'Bought ' + last(a.to) : 'Still holds', a.kind === 'switch' ? usd(a.bought) : a.heldShares === null || a.heldShares === undefined ? 'Not read' : a.dust ? 'Under 1 share' : a.left ? usd(a.left) : a.kind === 'exit' ? 'Nothing' : 'Under $1']]), // "Nothing" only for a confirmed exit
+        trio([['Sold', usd(a.sold)], ['Sold at', has(a.price) ? cents(a.price) : '–'], [a.kind === 'switch' ? 'Bought ' + last(a.to) : 'Still holds', a.kind === 'switch' ? usd(a.bought) : a.heldShares === null || a.heldShares === undefined ? 'Not read' : a.dust ? 'Under 1 share' : a.left ? usd(a.left) : a.kind === 'exit' ? 'Nothing' : (a.left === null || a.left === undefined) && a.heldShares >= 1 ? Math.round(a.heldShares).toLocaleString() + ' shares' : 'Under $1']]), // "Nothing" only for a confirmed exit; shares, not dollars, when the holdings gave no cost for them
         el('div', 'small', 'Net of anything it bought on the same side in the last 3 hours. A sale can be taking profit, cutting a loss or freeing up cash: the tape does not say which.'));
       var sf = el('div', 'foot'); add(sf, el('span', 'chip good', a.cat + ' record ' + signed(a.rec.net) + (a.rec.n ? ' over ' + a.rec.n : '')), el('span', 'chip', a.kind === 'switch' ? 'Switch' : a.kind === 'exit' ? 'Exit' : 'Sale')); if (al.fresh[a.id]) sf.appendChild(el('span', 'chip window', 'New')); c.appendChild(sf);
       c.disabled = false; return c;
@@ -2428,13 +2456,16 @@
       var g = a.net; var weak = a.lean === 'hedged';
       add(c, who, el('div', 'bet-t', (weak ? 'Leans ' : 'On ') + a.outcome + (weak ? ', but works both sides' : '')), el('div', 'sub', a.title),
         trio([['Paid if ' + last(a.outcome) + ' win', usd(g.for)], ['Paid if ' + last(a.other) + ' win', usd(g.against)], [last(a.outcome) + ' now', has(a.cur) ? cents(a.cur) : '–']]),
-        el('div', 'small', 'Bought in the last 3 hours: ' + g.adds.map(function (x) { return usd(x.usd) + ' of ' + x.outcome + ' at ' + cents(x.paid); }).join(', ') + '.'));
+        el('div', 'small', 'Bought in the last ' + scanWindow() + ': ' + g.adds.map(function (x) { return usd(x.usd) + ' of ' + x.outcome + ' at ' + cents(x.paid); }).join(', ') + '.' + (shareChange(a) ? ' Net change over that time: ' + shareChange(a) + ' of ' + a.outcome + ' (bought minus sold, the other side counted against).' : '') + ' The two "Paid if" figures are what it holds now, not what it just bought.'));
+      // The holdings behind the two figures were not all read: they are what is known, not the whole position.
+      if (a.bookPartial) { var fp = el('div', 'flag'); add(fp, icon('alert'), el('span', '', 'Known so far, not its whole position: its other holdings could not all be read, so a leg on the other side may be missing.')); c.appendChild(fp); }
       if (weak || a.quiet) { var fw = el('div', 'flag'); add(fw, icon('alert'), el('span', '', (a.quiet ? 'Its latest buying was on ' + a.other + ', the smaller side, so it is cutting this position, not adding to it. ' : '') + (weak ? 'The two payouts are close, so this is a weak lean. Wallets that buy both sides are often making the market, not picking a winner.' : ''))); c.appendChild(fw); }
       var gf = el('div', 'foot'); gf.appendChild(el('span', 'chip good', a.cat + ' record ' + signed(a.rec.net) + (a.rec.n ? ' over ' + a.rec.n : ''))); if (al.fresh[a.id]) gf.appendChild(el('span', 'chip window', 'New')); c.appendChild(gf);
       c.addEventListener('click', function () { openSheet(alertBet(a), { whales: [{ name: a.whale }] }); }); return c;
     }
     add(c, el('span', 'av', a.whale.replace(/^0x/, '').charAt(0)), who, el('div', 'bet-t', a.lean === 'against' ? 'Hedged with ' + usd(a.added) + ' of ' + (a.outcome || 'one side') : (a.fresh ? 'Opened ' : 'Added ') + usd(a.added) + ' on ' + (a.outcome || 'one side')), el('div', 'sub', a.title),
-      trio([['Bought at', cents(a.paid)], ['Stake now', usd(a.stake)], ['Price now', has(a.cur) ? cents(a.cur) : '–', !has(a.cur) || Math.abs(a.cur - a.paid) < 0.005 ? '' : a.cur > a.paid ? 'up' : 'down']]));
+      trio([['Bought at', cents(a.paid)], ['Stake now', usd(a.stake)], ['Price now', has(a.cur) ? cents(a.cur) : '–', !has(a.cur) || Math.abs(a.cur - a.paid) < 0.005 ? '' : a.cur > a.paid ? 'up' : 'down']]),
+      el('div', 'small', 'The headline is buying in the last ' + scanWindow() + ', net of sales' + (shareChange(a) ? ' (' + shareChange(a) + ' over that time)' : '') + '. "Stake now" is everything it holds on this outcome, at cost: a different figure.'));
     // one buy is not the whole bet: say so when the wallet holds as much or more the other way
     var n = a.net; var side = a.outcome || 'this side';
     if (n && a.lean !== 'for') {
@@ -2442,6 +2473,7 @@
       add(w, icon('alert'), el('span', '', (a.lean === 'against' ? 'This is a hedge, not a bet on ' + side + '. ' : 'Partly hedged. ') + 'The wallet is paid ' + usd(n.for) + ' if ' + side + ' wins and ' + usd(n.against) + ' if not' + (leg ? ', mostly through ' + leg.outcome + ' on "' + leg.title + '"' : '') + '.' + (a.lean === 'against' ? ' Its real position is against ' + side + '.' : '')));
       c.appendChild(w);
     }
+    if (a.seriesUnsure) c.appendChild(el('div', 'small', 'This is a side market. Where this wallet stands on the match itself could not be read whole, so nothing is said about it.'));
     if (a.series) c.appendChild(el('div', 'small', 'This is a side market. On the match itself this wallet is paid ' + usd(a.series.for) + ' if ' + a.series.lead + ' win and ' + usd(a.series.against) + ' if ' + a.series.other + ' win.'));
     var foot = el('div', 'foot'); foot.appendChild(el('span', 'chip good', a.cat + ' record ' + signed(a.rec.net) + (a.rec.n ? ' over ' + a.rec.n : '')));
     if (a.lean === 'against') foot.appendChild(el('span', 'chip', 'Hedge'));

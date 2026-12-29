@@ -17,7 +17,7 @@ async function build(phase, o, fetchOpts) {
   try {
     await withLibs(Object.assign({ now: () => A.at * 1000 }, F.net(Object.assign({ phase }, o || {}))), async (lib) => {
       A.board = await lib('sports').board('nfl'); A.desk = await lib('desk').game('nfl', F.ID).catch((e) => ({ error: e.message })); A.deskB = A.desk.error ? A.desk : await lib('desk').game('nfl', F.ID, 'b');
-      A.hist = await lib('desk').history('nfl', F.ID); A.detail = A.board.games.length ? await lib('sports').detail('nfl', F.EV).catch((e) => ({ error: e.message })) : null;
+      A.hist = await lib('desk').history('nfl', F.ID, A.desk && A.desk.startSrc === 'espn' ? A.desk.start : undefined); /* as the page asks for it: with the scoreboard's kick-off */ A.detail = A.board.games.length ? await lib('sports').detail('nfl', F.EV).catch((e) => ({ error: e.message })) : null;
     });
   } finally { global.fetch = real; }
   for (const k of ['board', 'desk', 'deskB', 'hist', 'detail']) if (A[k] && A[k].asOf) A[k].asOf = new Date(A.at * 1000).toISOString();
@@ -30,12 +30,18 @@ function open(A, popts) {
     if (u.pathname === '/api/sports' && q.get('league') === 'nfl') { if (q.get('view') === 'history') return S.A.hist; if (q.has('game')) return q.get('game') === F.ID ? (q.get('side') === 'b' && !S.A.desk.error ? Object.assign({}, S.A.desk, { path: S.A.deskB.path }) : S.A.desk) : { error: 'This game could not be found on the scoreboard.' }; if (q.has('event')) return S.A.detail || { error: 'This game is no longer listed on Kalshi. It has probably settled.' }; return S.A.board; }
     if (u.pathname === '/api/sports') return { asOf: now, games: [], extra: [], watch: [] };
     if (u.pathname === '/api/scan') return { asOf: now, matches: S.tennis || [] };
+    if (u.pathname === '/api/alerts' && S.scan) return S.scan(pg); // the wallet scan, when a check supplies one (popts.scan): S.scan can be swapped between refreshes
     return { asOf: now, alerts: [], off: true }; };
+  if (popts && popts.scan) S.scan = popts.scan;
   const P = page(Object.assign({ api, now: A.at * 1000 }, popts || {})); P.S = S; return P;
 }
 const byClass = (box, c) => box.all.filter((e) => String(e.className || '').split(' ').indexOf(c) >= 0);
 const text = (box, c) => byClass(box, c).map((e) => e.textContent).join(' | ');
 const fold = (P, k) => P.els.gDesk.all.find((e) => e.tagName === 'DETAILS' && e.dataset.k === 'gd-' + k);
+// The rows of the table with this class inside a box, each as its cells' text joined with " | ".
+const tableRows = (box, cls) => { const t = box.all.find((e) => e.tagName === 'TABLE' && String(e.className).split(' ').indexOf(cls) >= 0); return t ? t.all.filter((e) => e.tagName === 'TR').map((r) => r.children.map((c) => c.textContent).join(' | ')) : null; };
+const scope = (box) => text(box, 'scope').replace(/ +/g, ' ');
+const setInput = async (P, box, label, value) => { const i = P.inputs(box).find((e) => new RegExp(label).test(e.attrs['aria-label'] || '')); i.value = value; i.fire('change'); await P.drain(); };
 const openFold = async (P, k) => { const f = fold(P, k); f.open = true; f.fire('toggle'); await P.drain(); return f; };
 const tick = async (P, ms) => { for (const t of [...P.intervals.values()]) if (t.ms === ms) t.f(); await P.drain(); };
 
@@ -286,7 +292,8 @@ const tick = async (P, ms) => { for (const t of [...P.intervals.values()]) if (t
     const A = await build('live'); const P = open(A); await P.go('#g=nfl:' + F.ID); const S = await openFold(P, 'scn');
     assert.ok(/Line: DraftKings, SF -1.5/.test(S.textContent) && /the closing line, from before kick-off. It is not a live line/.test(S.textContent) && /not your ticket/.test(S.textContent) && /the feed gives no time for it/.test(S.textContent));
     assert.ok(/KC lead by 4\. SF -1\.5 is short by 5\.5 as it stands\. SF need to win by at least 2\./.test(text(S, 'scn-say')), text(S, 'scn-say'));
-    assert.ok(/Total 47\.5 \(DraftKings, closing\)\. 16 so far: over needs 32 more/.test(text(S, 'scn-say'))); eq(text(S, 'scn-score'), 'Now | SF 6, KC 10'.replace(' | ', ' '));
+    // (the total used to be one sentence about the over; it is now a row for each side: see the G5 total check below)
+    assert.ok(/DraftKings, the closing total from before kick-off/.test(S.textContent)); eq(tableRows(S, 'ou')[1], 'Over 47.5 | Short by 31.5 | 32 points more, to reach 48.'); eq(text(S, 'scn-score'), 'Now | SF 6, KC 10'.replace(' | ', ' '));
     // a hypothetical line: KC -3.5
     P.tap(S, 'KC'); await P.drain(); let inp = P.inputs(fold(P, 'scn'))[0]; inp.value = '-3.5'; inp.fire('change'); await P.drain();
     assert.ok(/your own number, a hypothetical/.test(fold(P, 'scn').textContent)); assert.ok(/KC -3\.5 covers by 0\.5 as it stands\. KC need to win by at least 4\./.test(text(fold(P, 'scn'), 'scn-say')));
@@ -300,7 +307,98 @@ const tick = async (P, ms) => { for (const t of [...P.intervals.values()]) if (t
     assert.ok(/The real score changed, so the what-if score was cleared/.test(fold(P, 'scn').textContent)); assert.ok(/SF 6, KC 13/.test(text(fold(P, 'scn'), 'scn-score')) && /Now/.test(text(fold(P, 'scn'), 'scn-score')));
     // bad input is refused, a pick'em is a line, and an exchange contract is its own thing
     inp = P.inputs(fold(P, 'scn'))[0]; inp.value = 'KC by 3'; inp.fire('change'); await P.drain(); assert.ok(/Use a number like -3\.5/.test(fold(P, 'scn').textContent)); inp.value = 'pk'; inp.fire('change'); await P.drain(); assert.ok(/KC need to win by at least 1\. A tie is a push\./.test(text(fold(P, 'scn'), 'scn-say')));
-    assert.ok(/means a win by 4 or more/.test(fold(P, 'scn').textContent) && /There is no push on a yes\/no contract/.test(fold(P, 'scn').textContent)); assert.ok(!/lock/i.test(fold(P, 'scn').textContent), 'no "lock" anywhere');
+    assert.ok(/a win by 4 or more/.test(fold(P, 'scn').textContent) && /There is no push on a yes\/no contract/.test(fold(P, 'scn').textContent)); assert.ok(!/lock/i.test(fold(P, 'scn').textContent), 'no "lock" anywhere');
+  });
+  await check('G5 total on the page: over AND under, each with what it needs; at, under and over the number; a whole number that can push; the final score; the teams either way round', async () => {
+    for (const flip of [false, true]) {
+      const A = await build('live', { flip }); const P = open(A); await P.go('#g=nfl:' + F.ID); let S = await openFold(P, 'scn');
+      eq(tableRows(S, 'ou')[0], ' | As it stands, 16 | What it needs');
+      eq(tableRows(S, 'ou').slice(1), ['Over 47.5 | Short by 31.5 | 32 points more, to reach 48.', 'Under 47.5 | Holding by 31.5 | No more than 31 points the rest of the way.'], 'both sides, and they are not the same sentence turned round');
+      assert.ok(/47\.5 is not a whole number, so a sportsbook total at it cannot push\. Under is not won until the game is over\./.test(S.textContent));
+      // a whole number: the push is said, for both sides
+      await setInput(P, fold(P, 'scn'), 'Total points number', '47'); S = fold(P, 'scn'); assert.ok(/Your own number, a hypothetical/.test(S.textContent));
+      eq(tableRows(S, 'ou').slice(1), ['Over 47 | Short by 31 | 32 points more, to reach 48.', 'Under 47 | Holding by 31 | No more than 30 points the rest of the way. Exactly 31 more is a push.']);
+      assert.ok(/A combined score of exactly 47 is a push at a sportsbook: both sides get their stake back\./.test(S.textContent));
+      // exactly on the number, one under it and one over it (the score is SF 6, KC 10: 16 in all)
+      await setInput(P, fold(P, 'scn'), 'Total points number', '16'); eq(tableRows(fold(P, 'scn'), 'ou').slice(1), ['Over 16 | A push as it stands | Any further point.', 'Under 16 | A push as it stands | Any further point loses it.']);
+      await setInput(P, fold(P, 'scn'), 'Total points number', '17'); eq(tableRows(fold(P, 'scn'), 'ou').slice(1), ['Over 17 | Short by 1 | 2 points more, to reach 18.', 'Under 17 | Holding by 1 | No more points: one more makes it a push.']);
+      await setInput(P, fold(P, 'scn'), 'Total points number', '16.5'); eq(tableRows(fold(P, 'scn'), 'ou').slice(1), ['Over 16.5 | Short by 0.5 | 1 point more, to reach 17.', 'Under 16.5 | Holding by 0.5 | No more points: one more takes it over.']);
+      await setInput(P, fold(P, 'scn'), 'Total points number', '15.5'); eq(tableRows(fold(P, 'scn'), 'ou').slice(1), ['Over 15.5 | Already over | Nothing more. Points do not come off, a corrected score aside.', 'Under 15.5 | Lost: the total is past it | Nothing can bring it back.']);
+      // not a number: said, and nothing changes
+      await setInput(P, fold(P, 'scn'), 'Total points number', 'lots'); assert.ok(/Use a number like 47\.5 or 221/.test(fold(P, 'scn').textContent)); eq(tableRows(fold(P, 'scn'), 'ou')[1].split(' | ')[0], 'Over 15.5');
+      P.tap(fold(P, 'scn'), 'Use the DraftKings total'); await P.drain(); eq(tableRows(fold(P, 'scn'), 'ou')[1].split(' | ')[0], 'Over 47.5');
+      // a what-if score is graded as a what-if
+      const row = byClass(fold(P, 'scn'), 'scn-acts')[0].all.find((e) => e.attrs && e.attrs['aria-label'] === 'Add a score for KC'); P.tap(row, 'Field goal'); await P.drain();
+      eq(tableRows(fold(P, 'scn'), 'ou')[0], ' | On the what-if score, 19 | What it needs');
+    }
+    // the final: a result for each side, nothing "as it stands"
+    const Fin = await build('final'); const Q = open(Fin); await Q.go('#g=nfl:' + F.ID); const S2 = await openFold(Q, 'scn');
+    eq(tableRows(S2, 'ou'), [' | On the final score, 29', 'Over 47.5 | Lost by 18.5', 'Under 47.5 | Won by 18.5']);
+    await setInput(Q, fold(Q, 'scn'), 'Total points number', '29'); eq(tableRows(fold(Q, 'scn'), 'ou').slice(1), ['Over 29 | Push', 'Under 29 | Push']);
+    // before kick-off: what each side needs, no result
+    const Pre = await build('pre'); const R = open(Pre); await R.go('#g=nfl:' + F.ID); eq(tableRows(await openFold(R, 'scn'), 'ou'), [' | Needs', 'Over 47.5 | 48 points or more in all', 'Under 47.5 | 47 points or fewer in all']);
+    // no total in the feed: said, and one can be tried
+    const noT = JSON.parse(JSON.stringify(Pre)); noT.desk.book.total = null; noT.deskB = noT.desk; const N = open(noT); await N.go('#g=nfl:' + F.ID); const S3 = await openFold(N, 'scn');
+    assert.ok(/No total in the feed\. Enter one to try it\./.test(S3.textContent)); eq(tableRows(S3, 'ou'), null);
+  });
+  await check('G5 what the numbers cover: overtime and the regulation score, a level finish, a game that is off, and no settlement rule that the feed did not give', async () => {
+    // won 23 to 20 in overtime; level at 20 after four quarters
+    const ot = { score: { a: 23, b: 20 }, period: 5, detail: 'Final/OT', lines: { a: [3, 3, 7, 7, 3], b: [7, 3, 3, 7, 0] } };
+    for (const flip of [false, true]) {
+      const A = await build('final', Object.assign({ flip }, ot)); eq(A.desk.reg, { ok: true, a: 20, b: 20, periods: 4, overtime: true, level: true });
+      const P = open(A); await P.go('#g=nfl:' + F.ID); const S = await openFold(P, 'scn'); const sc = scope(S);
+      assert.ok(/Score used\. The score on the scoreboard, final, overtime included\./.test(sc), sc);
+      assert.ok(/Regulation\. Regulation ended SF 20, KC 20, level, and the game went to overtime\. On that score, for a bet that does not count overtime: SF -1\.5 is short by 1\.5; over 47\.5 loses by 7\.5 and under wins by 7\.5\./.test(sc), sc);
+      assert.ok(/SF -1\.5 covers by 1\.5 as it stands/.test(text(S, 'scn-say')), 'the full score and the regulation score give different answers, and both are shown: ' + text(S, 'scn-say'));
+      assert.ok(/Overtime\. The feed says nothing about whether a line counts overtime\. That is on your ticket or in the contract\./.test(sc));
+    }
+    // a level finish
+    let A = await build('final', { score: { a: 20, b: 20 }, period: 5, detail: 'Final/OT', lines: { a: [3, 3, 7, 7, 0], b: [7, 3, 3, 7, 0] } }); let P = open(A); await P.go('#g=nfl:' + F.ID); let S = await openFold(P, 'scn');
+    assert.ok(/A tie\. This game ended level\. Against a handicap a level game is a margin of zero/.test(scope(S)) && /What a level game pays on a bet or a contract to win is the sportsbook's or the exchange's own rule, and it is not known here/.test(scope(S)));
+    assert.ok(/Level\. SF -1\.5 is short by 1\.5 as it stands/.test(text(S, 'scn-say')), text(S, 'scn-say'));
+    // the periods are missing, or do not add up: the regulation score is not known, and nothing stands in for it
+    A = await build('final', Object.assign({}, ot, { lines: null })); eq(A.desk.reg, { ok: false, why: 'no-periods', periods: 4 }); P = open(A); await P.go('#g=nfl:' + F.ID); S = await openFold(P, 'scn');
+    assert.ok(/Regulation\. The score at the end of regulation is not known here \(the feed did not list points by period\)\. A bet that does not count overtime is graded on that score, so it cannot be graded on this page\./.test(scope(S)), scope(S));
+    A = await build('final', Object.assign({}, ot, { lines: { a: [3, 3, 7, 7, 6], b: [7, 3, 3, 7, 0] } })); eq(A.desk.reg.why, 'mismatch'); P = open(A); await P.go('#g=nfl:' + F.ID); assert.ok(/the periods in the feed do not add up to the score/.test(scope(await openFold(P, 'scn'))));
+    A = await build('final', Object.assign({}, ot, { lines: { a: [3, null, 7, 7, 3], b: [7, 3, 3, 7, 0] } })); eq(A.desk.reg.why, 'no-periods', 'a period with no number: the list is not used at all');
+    // in regulation, in play: nothing to say about regulation yet; a finished game with no overtime: regulation is the final
+    A = await build('live'); eq(A.desk.reg.why, 'not-over'); P = open(A); await P.go('#g=nfl:' + F.ID); S = await openFold(P, 'scn'); assert.ok(!/Regulation\./.test(scope(S)) && /Score used\. The score on the scoreboard now\./.test(scope(S)));
+    A = await build('final'); eq(A.desk.reg, { ok: true, a: 9, b: 20, periods: 4, overtime: false, level: false }); P = open(A); await P.go('#g=nfl:' + F.ID); assert.ok(/Regulation\. Regulation ended SF 9, KC 20\./.test(scope(await openFold(P, 'scn'))));
+    // a game that is off: nothing is graded
+    for (const [st, word] of [['STATUS_POSTPONED', 'postponed'], ['STATUS_CANCELED', 'cancelled']]) {
+      A = await build('pre', { status: st }); P = open(A); await P.go('#g=nfl:' + F.ID); S = await openFold(P, 'scn');
+      assert.ok(new RegExp('This game is ' + word + '\\. Whether a bet or a contract stands, is void or carries over to another day is the sportsbook\'s or the exchange\'s own rule, and it is not known here\\. Nothing is graded below\\.').test(S.textContent), S.textContent.slice(0, 300));
+      assert.ok(!/as it stands/.test(text(S, 'scn-say')) && /No score is used for a game that is/.test(S.textContent)); eq(byClass(S, 'scn-acts').length, 0, 'and no what-if score is offered');
+    }
+    A = await build('live', { status: 'STATUS_SUSPENDED' }); P = open(A); await P.go('#g=nfl:' + F.ID); S = await openFold(P, 'scn'); assert.ok(/This game is suspended\..*The score below is where it stopped, not a result\./.test(S.textContent));
+    // nothing on the desk states a settlement rule the feed did not give
+    for (const ph of ['pre', 'live', 'final']) { A = await build(ph); eq(A.desk.book.scope, { overtime: null, tie: null, notCompleted: null, from: 'not in the feed' }); P = open(A); await P.go('#g=nfl:' + F.ID); await openFold(P, 'scn'); await openFold(P, 'mkt'); const all = P.els.gDesk.textContent;
+      assert.ok(!/overtime included\. Settled|Full game, overtime included|Winner of the game, overtime included/.test(all), 'a rule nobody sent: ' + (/[^.]*overtime included[^.]*\./.exec(all) || [''])[0]); assert.ok(/does not say what it covers/.test(all)); }
+    // the contract's own wording: shown as listed when the list carries it, and "not read" when it does not
+    A = await build('live'); eq(A.desk.market.rules.a.slice(0, 31), 'Made-up wording for the checks:'); P = open(A); await P.go('#g=nfl:' + F.ID); let M = await openFold(P, 'mkt');
+    assert.ok(/Kalshi's wording for this contract/.test(M.textContent) && /resolves to Yes if San Francisco wins/.test(text(M, 'rule-text')) && /This page does not interpret it/.test(M.textContent));
+    P.tap(M, 'Chiefs to win'); await P.drain(); assert.ok(/resolves to Yes if Kansas City wins/.test(text(fold(P, 'mkt'), 'rule-text')), 'the other team\'s contract has its own wording');
+    A = await build('live', { rules: false }); eq(A.desk.market.rules, null); P = open(A); await P.go('#g=nfl:' + F.ID); M = await openFold(P, 'mkt');
+    assert.ok(/The contract's own rules were not in what was read\. Nothing is assumed here about overtime, a tie or a game that is postponed or not completed/.test(M.textContent)); eq(byClass(M, 'rule-text').length, 0);
+    eq(Object.keys((await build('live')).board.games[0]).indexOf('rules'), -1, 'the wording is not sent with every board refresh');
+  });
+  await check('G5 exchange strike on the page: both wordings side by side, for a margin and for a total, on, under and over the strike, for either team', async () => {
+    const A = await build('live'); const P = open(A); await P.go('#g=nfl:' + F.ID); await openFold(P, 'scn'); const S = () => fold(P, 'scn');
+    // KC lead by 4. The line is SF -1.5, so the contract starts about SF.
+    eq(tableRows(S(), 'ex'), ['Wording | Yes needs | On SF down 4', '"SF win by more than 3.5" (strict) | a SF win by 4 or more | No', '"SF win by 3.5 or more" (inclusive) | a SF win by 4 or more | No']);
+    assert.ok(/3\.5 is not a whole number, so the two wordings mean the same thing: a win by 4 or more\./.test(S().textContent));
+    P.tap(S(), 'KC'); await P.drain(); // the line, and with it the contract, is now about KC
+    const t = async (strike) => { await setInput(P, S(), 'Contract strike', String(strike)); return tableRows(S(), 'ex').slice(1).map((r) => r.split(' | ').slice(1).join(' | ')); };
+    eq(tableRows(S(), 'ex')[0], 'Wording | Yes needs | On KC up 4');
+    eq(await t(4), ['a KC win by 5 or more | No', 'a KC win by 4 or more | Yes'], 'exactly on the strike: the two wordings disagree');
+    assert.ok(/On exactly 4 the two wordings give different answers: the strict one is No, the inclusive one is Yes\. A sportsbook would call that a push; a yes or no contract does not push\./.test(S().textContent));
+    eq(await t(3), ['a KC win by 4 or more | Yes', 'a KC win by 3 or more | Yes']); eq(await t(5), ['a KC win by 6 or more | No', 'a KC win by 5 or more | No']);
+    // a total: 16 points so far
+    P.tap(S(), 'Total points'); await P.drain(); eq(tableRows(S(), 'ex')[0], 'Wording | Yes needs | On 16 points');
+    eq(await t(16), ['17 or more points in all | No', '16 or more points in all | Yes']); eq(await t(15), ['16 or more points in all | Yes', '15 or more points in all | Yes']); eq(await t(16.5), ['17 or more points in all | No', '17 or more points in all | No']);
+    assert.ok(/Which wording a contract uses, whether overtime counts, and what it pays if the game is level, postponed or not completed are in the contract's own rules, and this page does not know them\. The spread and total contracts Kalshi lists for this game are on its market page/.test(S().textContent));
+    // before kick-off there is no score: the wordings and what each needs, and no answer
+    const Pre = await build('pre'); const R = open(Pre); await R.go('#g=nfl:' + F.ID); const S0 = await openFold(R, 'scn'); eq(tableRows(S0, 'ex')[0], 'Wording | Yes needs | Now'); eq(tableRows(S0, 'ex')[1].split(' | ')[2], '–');
   });
   await check('G6 market on the page: the chosen team stays the chosen team, a price is for a number of contracts or says it is not, and no bid is no sale', async () => {
     const A = await build('live'); const mem = {}; let P = open(A, { mem }); await P.go('#g=nfl:' + F.ID); let M = await openFold(P, 'mkt');
@@ -321,6 +419,143 @@ const tick = async (P, ms) => { for (const t of [...P.intervals.values()]) if (t
     // a quote that could not be refreshed for a while is not offered as a price
     P.now += 120000; P.S.A.desk = { error: 'Kalshi 503' }; await tick(P, 10000); assert.ok(/Buy now: The quote is too old to act on/.test(text(fold(P, 'mkt'), 'scn-say')), 'the answers stopped two minutes ago: what is on screen is no longer offered as a price');
     assert.ok(/This score was read 2 min ago and could not be refreshed/.test(P.els.gDesk.textContent), 'and the score says how old it is');
+  });
+  await check('G6 wallets on the page: the saved record, recent buying and selling, the change in shares and what is held are four labelled sections, each with its scope, what it is out of and its time; a scan that is missing, old or incomplete says so; nothing is tied to a game the server did not match', async () => {
+    const A = await build('live'); const now0 = A.at;
+    const scan = (alerts, more) => (pg) => Object.assign({ asOf: new Date(pg.now - 60000).toISOString(), minutes: 180, minStake: 50000, minAdd: 10000, wallets: 43, failed: 0, partial: 0, withheld: 0, unread: 0, ok: new Array(43).fill('0x'), alerts }, more || {});
+    const add = (o) => Object.assign({ id: 'w1|sfkc', whale: 'Whale One', cat: 'NFL', rec: { net: 1, n: 1 }, title: 'SF v KC', grouped: true, outcome: 'Chiefs', other: '49ers', added: 60000, paid: 0.6, shares: 100000, stake: 180000, cur: 0.67, lean: 'for', net: { for: 300000, against: 0, lean: 'for', legs: [], adds: [{ usd: 60000, outcome: 'Chiefs', paid: 0.6 }] }, last: now0 - 600, ref: { event: F.EV } }, o);
+    const secs = (M) => byClass(M, 'wsec').map((e) => e.textContent.replace(/ +/g, ' ')); const mkt = async (P) => { await P.go('#g=nfl:' + F.ID); return openFold(P, 'mkt'); };
+    // ---- no scan behind the answer: sections 2 to 4 say so, and section 1 is still the saved record
+    let P = open(A); let M = await mkt(P); let S4 = secs(M); eq(S4.length, 4); eq(S4.map((t) => t.slice(0, 2)), ['1.', '2.', '3.', '4.']);
+    assert.ok(/^1\. Saved record ?4 of 43 tracked wallets pass the static screens for NFL\. One of them accounts for 82\.6% of that group's saved NFL profit \(\$9\.1M of \$11M\)\./.test(S4[0]), S4[0]);
+    assert.ok(/Scope: profit in NFL markets as saved when the wallet list was built, 20\d\d-\d\d-\d\d \(\d+ days? ago\)\. Out of: the 4 wallets that pass, not all 43 and not every bettor\./.test(S4[0]), S4[0]);
+    for (const t of S4.slice(1)) assert.ok(/The wallet scan is switched off on this server\./.test(t), t);
+    // ---- a scan with nothing for this game, every wallet read whole: "none" means none
+    P = open(A, { scan: scan([]) }); M = await mkt(P); S4 = secs(M);
+    assert.ok(/^2\. Recent buying and selling ?No tracked wallet is listed for this game in the last 3 hours\. ?Scope: fills in the last 3 hours, net of the other direction on the same outcome, and only a net add of \$10k or more on a holding of \$50k or more\. Out of: 43 of 43 tracked wallets were read whole\. Dollars spent, not shares, and not what is held\.$/.test(S4[1]), S4[1]);
+    assert.ok(/^3\. Net change in shares ?Nothing listed, for the same reason\. ?Scope: shares bought minus shares sold in the same 3 hours, per outcome\. This is the direction\./.test(S4[2]), S4[2]);
+    assert.ok(/^4\. What they hold now ?No holding is shown: holdings are only read for a wallet listed above\. ?Scope: this game's winner market on Polymarket and any title market it decides, both outcomes, as read in the scan\. Not other accounts, not other venues, not Kalshi\./.test(S4[3]), S4[3]);
+    assert.ok(/Scan read .* \(60s ago\)\. The scan runs every five minutes/.test(M.textContent), 'its own time, apart from the quote\'s'); assert.ok(!/not the same as none/.test(M.textContent));
+    // ---- the same empty answer from a scan that could not read everything: "none" is not claimed
+    P = open(A, { scan: scan([], { failed: 1, partial: 2, unread: 3, ok: new Array(37).fill('0x') }) }); M = await mkt(P); S4 = secs(M);
+    for (const t of S4.slice(1)) assert.ok(/That is not the same as none: 1 wallet could not be read at all; 2 wallets traded too much to be read in full, so nothing is said about them; 3 markets left out because what a wallet holds there could not be read whole\./.test(t), t);
+    assert.ok(/Out of: 37 of 43 tracked wallets were read whole; 1 wallet could not be read at all/.test(S4[1]));
+    // ---- one wallet on this game: three different answers about it
+    P = open(A, { scan: scan([add({})]) }); M = await mkt(P); S4 = secs(M);
+    assert.ok(/^2\. Recent buying and selling ?Whale One bought \$60k of Chiefs at an average of 60¢\. Last fill /.test(S4[1]), S4[1]); assert.ok(/^3\. Net change in shares ?Whale One: \+100,000 shares of Chiefs\./.test(S4[2]), S4[2]);
+    assert.ok(/^4\. What they hold now ?Whale One is paid \$300k if Chiefs win and \$0 if 49ers win\. ?Scope/.test(S4[3]), S4[3]);
+    // dollars in, shares out; both sides held; holdings not all read; a leg that could not be placed; a market maker
+    P = open(A, { scan: scan([add({ added: 20000, shares: -20000, lean: 'hedged', bookPartial: true, quiet: true, maker: { is: true, kind: 'maker', why: ['x'] }, net: { for: 300000, against: 250000, lean: 'hedged', legs: [{}], adds: [] } })]) }); M = await mkt(P); S4 = secs(M);
+    assert.ok(/Whale One bought \$20k of Chiefs at an average of 60¢\. That was on its smaller side: a trim of its position, not an addition to it\. Flagged as a likely market maker: its fills say little about who wins\./.test(S4[1]), S4[1]);
+    assert.ok(/Whale One: −20,000 shares of Chiefs\./.test(S4[2]), 'the dollars went in and the shares went down: both are shown, neither is turned into the other');
+    assert.ok(/Whale One is paid \$300k if Chiefs win and \$250k if 49ers win\. Both sides are held: the two legs are shown, not netted into a direction\. Known so far: its other holdings could not all be read, so this is not its whole position\./.test(S4[3]), S4[3]);
+    P = open(A, { scan: scan([add({ lean: 'unknown', net: { for: 300000, against: 0, lean: 'unknown', legs: [], unsure: [{ why: 'size' }], adds: [] } })]) }); M = await mkt(P);
+    assert.ok(/Whale One: not read\. A leg of its position could not be placed, so no direction is given\./.test(secs(M)[3]) && !/is paid \$300k/.test(M.textContent));
+    P = open(A, { scan: scan([add({ lean: 'against', net: { for: 100000, against: 300000, lean: 'against', legs: [{}], adds: [] } })]) }); M = await mkt(P); assert.ok(/Its position is against Chiefs: the buy above was a hedge\./.test(secs(M)[3]));
+    // ---- sales: what is left in dollars, in shares when no cost was given, under a share, nothing, or not read
+    const sell = (o) => Object.assign({ id: 's1', sell: true, kind: 'trim', whale: 'Whale Two', cat: 'NFL', rec: { net: 1, n: 1 }, title: 'SF v KC', outcome: '49ers', sold: 50000, price: 0.5, shares: 100000, heldShares: 20000, left: 9000, last: now0 - 300, ref: { event: F.EV } }, o);
+    const left = async (o) => { const Q = open(A, { scan: scan([sell(o)]) }); const Mq = await mkt(Q); return secs(Mq); };
+    S4 = await left({}); assert.ok(/Whale Two sold \$50k of 49ers at 50¢\./.test(S4[1]) && /Whale Two: −100,000 shares of 49ers\./.test(S4[2]) && /Whale Two after that sale: 20,000 shares of 49ers \(\$9k at cost\)\./.test(S4[3]), S4.join(' || '));
+    assert.ok(/Whale Two after that sale: 120,000 shares of 49ers \(what they cost was not given\)\./.test((await left({ heldShares: 120000, left: null }))[3]));
+    assert.ok(/Whale Two: not read\. What it holds here could not be read whole, so nothing is said about what is left\./.test((await left({ heldShares: null, left: null }))[3]));
+    assert.ok(/after that sale: under 1 share of 49ers\./.test((await left({ heldShares: 0.4, dust: true, left: 0 }))[3])); S4 = await left({ kind: 'exit', heldShares: 0, left: 0 }); assert.ok(/Whale Two sold out of 49ers \(\$50k\) at 50¢\./.test(S4[1]) && /after that sale: nothing left of 49ers\./.test(S4[3]), S4.join(' || '));
+    // ---- only what the server matched to this game; another game's and an unmatched one are not borrowed
+    P = open(A, { scan: scan([add({ id: 'other', whale: 'Elsewhere', ref: { event: 'KXNFLGAME-26DEC27DENLAC' } }), add({ id: 'nomatch', whale: 'Nowhere', ref: undefined, refMiss: 'outcome' })]) }); M = await mkt(P);
+    assert.ok(!/Elsewhere|Nowhere/.test(M.textContent) && /No tracked wallet is listed for this game/.test(secs(M)[1])); assert.ok(/1 other NFL wallet alert could not be matched to a game on this board: it is on the Alerts tab and in none of the above\./.test(M.textContent));
+    // ---- an old scan is flagged, and the section is redrawn when a newer one arrives
+    P = open(A, { scan: (pg) => Object.assign(scan([add({})])(pg), { asOf: new Date(pg.now - 15 * 60000).toISOString() }) }); M = await mkt(P);
+    assert.ok(/The wallet scan is 15 min old\. It runs every five minutes, so at least one has been missed: what is below may have changed\./.test(text(M, 'flag')), text(M, 'flag'));
+    P.S.scan = scan([]); await tick(P, 60000); await tick(P, 10000); M = fold(P, 'mkt'); assert.ok(!/The wallet scan is 15 min old/.test(M.textContent) && /No tracked wallet is listed for this game/.test(M.textContent), 'the newer scan replaced it on the next refresh');
+    // ---- a game with no market: no wallet activity can be tied to it, and that is what it says
+    const N = await build('live', { market: false }); P = open(N, { scan: scan([add({})]) }); await P.go('#g=nfl:' + F.ID); M = await openFold(P, 'mkt'); assert.ok(!/Whale One/.test(M.textContent));
+    // ---- the page makes no request of its own for any of this
+    P = open(A, { scan: scan([add({})]) }); await P.drain(); const before = P.S.calls.filter((c) => /alerts/.test(c)).length; await mkt(P); eq([before, P.S.calls.filter((c) => /alerts/.test(c)).length], [1, 1], 'the desk reads the scan the page already asked for when it started, and asks for none itself');
+  });
+  await check('G4 kick-off times kept: the cut-off is an instant, a game on the same day counts only if it was over, one with no time is left out and said to be, and a missing time column falls back to whole days', async () => {
+    const HEAD = 'game_id,season,game_type,week,gameday,weekday,gametime,away_team,away_score,home_team,home_score,location,overtime,espn,stadium';
+    const row = (id, type, wk, day, time, away, as, home, hs, espn, loc) => [id, day.slice(0, 4) - (Number(day.slice(5, 7)) < 6 ? 1 : 0), type, wk, day, 'Sunday', time, away, as, home, hs, loc || 'Home', 0, espn || '', 'Made-up Field'].join(',');
+    const day = '2026-12-27';
+    const csv = [HEAD, row('2025_17_AAA_BBB', 'REG', 17, '2025-12-28', '13:00', 'AAA', 0, 'BBB', 6), row('2026_15_AAA_BBB', 'REG', 15, '2026-12-26', '', 'AAA', 1, 'BBB', 0),
+      row('2026_16_AAA_BBB_early', 'REG', 16, day, '09:30', 'AAA', 20, 'BBB', 10), row('2026_16_AAA_BBB_one', 'REG', 16, day, '13:00', 'AAA', 3, 'BBB', 0), row('2026_16_AAA_BBB_notime', 'REG', 16, day, '', 'AAA', 14, 'BBB', 0),
+      row('2026_16_AAA_BBB', 'REG', 16, day, '16:25', 'AAA', 30, 'BBB', 0, '900'), row('2026_16_AAA_BBB_night', 'REG', 16, day, '20:20', 'AAA', 7, 'BBB', 0), row('2026_17_AAA_BBB', 'REG', 17, '2027-01-03', '13:00', 'AAA', 9, 'BBB', 0)].join('\n');
+    await withLibs({}, async (lib) => { const T = lib('desk')._test; const arch = T.parseArchive(csv); const me = arch.byEspn['900'];
+      eq([arch.times, arch.noTime, new Date(me.t * 1000).toISOString()], [true, 2, '2026-12-27T21:25:00.000Z'], 'the kick-off is kept as an instant; two played rows have no time, and that is counted');
+      const h = T.historyFor(arch, me, { start: me.t });
+      eq([h.cutoff.from, h.cutoff.timeKnown, h.cutoff.conflict, h.cutoff.t, h.game.day], ['scoreboard', true, false, me.t, day]);
+      eq([h.series.all.n, h.series.all.aWins, h.series.all.bWins], [3, 2, 1], 'last season, yesterday, and this morning\'s game that was over by 4:25. Not the one o\'clock game, not the game with no time, not this game, nothing later');
+      eq(h.incomplete.left.map((x) => x.id + ':' + x.why).sort(), ['2026_16_AAA_BBB_notime:no-time', '2026_16_AAA_BBB_one:running']); eq(h.series.all.left.length, 2); eq(h.a.season.n, 2, 'the season form leaves the same two out');
+      assert.ok(/over before kick-off on 2026-12-27/.test(h.cut));
+      // the archive alone (no scoreboard time): the same answer, from its own clock time
+      const h2 = T.historyFor(arch, me, {}); eq([h2.cutoff.from, h2.cutoff.timeKnown, h2.series.all.n, h2.incomplete.left.length], ['archive', true, 3, 2]);
+      // a file with no time column: whole days, and nothing else from that day is counted either way
+      const bare = csv.split('\n').map((l) => { const c = l.split(','); c.splice(6, 1); return c.join(','); }).join('\n'); const arch2 = T.parseArchive(bare); const me2 = arch2.byEspn['900'];
+      eq([arch2.times, me2.t], [false, null]); const h3 = T.historyFor(arch2, me2, {}); eq([h3.cutoff.timeKnown, h3.series.all.n, h3.incomplete.left.length, h3.incomplete.archiveHasTimes], [false, 2, 4, false], 'last season and yesterday; all four other games that day are unplaceable');
+      assert.ok(/over before 2026-12-27/.test(h3.cut) && !/kick-off/.test(h3.cut));
+      // ...unless the scoreboard supplies this game's time: then the games that day with no time of their own are still left out
+      const h4 = T.historyFor(arch2, me2, { start: me.t }); eq([h4.cutoff.from, h4.cutoff.timeKnown, h4.series.all.n, h4.incomplete.left.every((x) => x.why === 'no-time'), h4.incomplete.left.length], ['scoreboard', true, 2, true, 4]);
+    });
+  });
+  await check('G4 a moved game, a corrected result, the first game of a season, a playoff game, and a result that is not in yet: each is frozen at the right moment and labelled', async () => {
+    const HEAD = 'game_id,season,game_type,week,gameday,weekday,gametime,away_team,away_score,home_team,home_score,location,overtime,espn,stadium';
+    const row = (id, season, type, wk, day, time, away, as, home, hs, espn, loc) => [id, season, type, wk, day, 'Sunday', time, away, as, home, hs, loc || 'Home', 0, espn || '', 'Made-up Field'].join(',');
+    await withLibs({}, async (lib) => { const T = lib('desk')._test; const G2 = require(path.join(root, 'assets', 'game.js'));
+      // ---- moved: the archive still has Sunday 4:25; the scoreboard says Tuesday night. AAA played CCC on the Monday.
+      let arch = T.parseArchive([HEAD, row('2026_15_AAA_BBB', 2026, 'REG', 15, '2026-12-20', '13:00', 'AAA', 10, 'BBB', 3), row('2026_16_AAA_BBB', 2026, 'REG', 16, '2026-12-27', '16:25', 'AAA', '', 'BBB', '', '900'), row('2026_16_CCC_AAA', 2026, 'REG', 16, '2026-12-28', '20:15', 'CCC', 21, 'AAA', 0)].join('\n'));
+      let me = arch.byEspn['900']; const tue = G2.kickoffET('2026-12-29', '20:15');
+      let h = T.historyFor(arch, me, { start: tue }); eq([h.cutoff.conflict, h.cutoff.from, h.cutoff.day, h.cutoff.t, h.a.season.n], [true, 'archive', '2026-12-27', me.t, 1], 'two start times: the earlier is the cut-off, so the Monday game (which a Tuesday cut-off would count) is not counted');
+      eq(h.cutoff.other, { archive: me.t, scoreboard: tue });
+      // moved the other way: the scoreboard has Saturday, the archive still has Sunday
+      const sat = G2.kickoffET('2026-12-26', '16:30'); h = T.historyFor(arch, me, { start: sat }); eq([h.cutoff.conflict, h.cutoff.from, h.cutoff.day, h.game.day], [true, 'scoreboard', '2026-12-26', '2026-12-26']);
+      // half an hour is not a move
+      h = T.historyFor(arch, me, { start: me.t + 1500 }); eq([h.cutoff.conflict, h.cutoff.from], [false, 'scoreboard']);
+      // the archive has a day and no time; the scoreboard has another day
+      arch = T.parseArchive([HEAD, row('2026_16_AAA_BBB', 2026, 'REG', 16, '2026-12-27', '', 'AAA', '', 'BBB', '', '900')].join('\n')); me = arch.byEspn['900'];
+      eq([T.cutoffFor(me, tue).day, T.cutoffFor(me, tue).timeKnown, T.cutoffFor(me, tue).conflict, T.cutoffFor(me, sat).day, T.cutoffFor(me, sat).timeKnown], ['2026-12-27', false, true, '2026-12-26', true]);
+      eq(T.cutoffFor(me, null), { id: '2026_16_AAA_BBB', day: '2026-12-27', t: null, from: 'archive', timeKnown: false, conflict: false });
+      // ---- a corrected result: the same game listed again replaces the first listing, it is not a second game
+      arch = T.parseArchive([HEAD, row('2026_15_AAA_BBB', 2026, 'REG', 15, '2026-12-20', '13:00', 'AAA', 10, 'BBB', 13), row('2026_15_AAA_BBB', 2026, 'REG', 15, '2026-12-20', '13:00', 'AAA', 16, 'BBB', 13), row('2026_16_AAA_BBB', 2026, 'REG', 16, '2026-12-27', '16:25', 'AAA', 1, 'BBB', 0, '900')].join('\n'));
+      h = T.historyFor(arch, arch.byEspn['900'], {}); eq([h.series.all.n, h.series.all.aWins, h.series.all.bWins], [1, 1, 0], 'one meeting, with the corrected score');
+      // ---- the first game of a season: no season form, and the gap is the off-season
+      arch = T.parseArchive([HEAD, row('2025_17_AAA_BBB', 2025, 'REG', 17, '2026-01-04', '13:00', 'AAA', 20, 'BBB', 17), row('2025_18_CCC_AAA', 2025, 'WC', 19, '2026-01-11', '16:30', 'CCC', 10, 'AAA', 24), row('2026_01_AAA_BBB', 2026, 'REG', 1, '2026-09-13', '13:00', 'AAA', '', 'BBB', '', '900')].join('\n'));
+      h = T.historyFor(arch, arch.byEspn['900'], {}); eq([h.a.season.n, h.a.opener, h.a.rest, h.a.restFrom.sameSeason, h.a.streak.n, h.a.streak.spans, h.a.last5.n], [0, true, 245, false, 2, true, 2], 'nothing this season; 245 days is the off-season; the two straight wins are last season\'s');
+      eq([h.b.opener, h.b.rest, h.b.streak.spans], [true, 252, true]);
+      // ---- a playoff game: the season so far includes the playoff games already played, and the regular season is given on its own
+      arch = T.parseArchive([HEAD, row('2026_17_AAA_BBB', 2026, 'REG', 17, '2027-01-03', '13:00', 'AAA', 20, 'BBB', 17), row('2026_19_CCC_AAA', 2026, 'WC', 19, '2027-01-10', '16:30', 'CCC', 10, 'AAA', 24), row('2026_20_AAA_BBB', 2026, 'DIV', 20, '2027-01-17', '15:00', 'AAA', '', 'BBB', '', '900', 'Neutral')].join('\n'));
+      h = T.historyFor(arch, arch.byEspn['900'], {}); eq([h.game.post, h.game.type, h.game.neutral, h.a.season.n, h.a.regular.n, h.b.season.n, h.b.regular.n, h.series.regular.n, h.series.all.n], [true, 'DIV', true, 2, 1, 1, 1, 1, 1]);
+      eq(T.historyFor(T.parseArchive([HEAD, row('2026_16_AAA_BBB', 2026, 'REG', 16, '2026-12-27', '16:25', 'AAA', '', 'BBB', '', '900')].join('\n')), { id: '2026_16_AAA_BBB', season: 2026, type: 'REG', week: 16, day: '2026-12-27', t: null, away: 'AAA', home: 'BBB', as: null, hs: null }, {}).a.regular, null, 'a regular-season game has no separate regular-season line');
+      // ---- an earlier game with no result in the file yet: said, not silently missing
+      arch = T.parseArchive([HEAD, row('2026_14_AAA_BBB', 2026, 'REG', 14, '2026-12-13', '13:00', 'AAA', 20, 'BBB', 17), row('2026_15_AAA_CCC', 2026, 'REG', 15, '2026-12-20', '13:00', 'AAA', '', 'CCC', ''), row('2026_15_DDD_EEE', 2026, 'REG', 15, '2026-12-20', '13:00', 'DDD', '', 'EEE', ''), row('2026_16_AAA_BBB', 2026, 'REG', 16, '2026-12-27', '16:25', 'AAA', '', 'BBB', '', '900'), row('2026_17_AAA_BBB', 2026, 'REG', 17, '2027-01-03', '13:00', 'AAA', '', 'BBB', '')].join('\n'));
+      h = T.historyFor(arch, arch.byEspn['900'], {}); eq(h.incomplete.pending, [{ id: '2026_15_AAA_CCC', day: '2026-12-20' }], 'last week\'s game of one of these teams; not another pair\'s, not this game, not next week\'s'); eq([h.a.pending.length, h.b.pending.length], [1, 0]);
+    });
+    // ---- through the server and the page: the sample game, asked for with the scoreboard's kick-off
+    const A = await build('final'); eq([A.hist.cutoff.from, A.hist.cutoff.timeKnown, A.hist.cutoff.conflict, A.hist.cutoff.t, A.hist.incomplete.left, A.hist.incomplete.pending], ['scoreboard', true, false, F.KICK, [], []]);
+    eq([A.hist.series.all.n, A.hist.series.all.aWins, A.hist.series.all.bWins, A.hist.a.streak.n, A.hist.a.streak.spans, A.hist.a.season.n], [10, 3, 7, 7, false, 14], 'the dated facts are unchanged by the finer cut-off');
+    const P = open(A); await P.go('#g=nfl:' + F.ID); const Hf = await openFold(P, 'hist'); assert.ok(P.S.calls.some((c) => /view=history&game=401873153&start=1798406700$/.test(c)), 'the page sends the scoreboard\'s kick-off: ' + P.S.calls.filter((c) => /history/.test(c)).join(' '));
+    assert.ok(/Cut-off\. +Kick-off, .* your time, from the scoreboard\. A game counts only if it kicked off at least 4 hours before that, so that it was over\./.test(scope(Hf)), scope(Hf)); assert.ok(!/Left out|Not in yet|Two start times/.test(scope(Hf)));
+    // the same page with a moved game, a left-out game and a missing result: each is said before any figure
+    const B = JSON.parse(JSON.stringify(A)); B.hist.cutoff.conflict = true; B.hist.cutoff.from = 'archive'; B.hist.cutoff.other = { archive: F.KICK, scoreboard: F.KICK + 2 * 86400 }; B.hist.incomplete.left = [{ id: 'x', day: '2026-12-27', why: 'running' }, { id: 'y', day: '2026-12-27', why: 'no-time' }]; B.hist.incomplete.pending = [{ id: 'z', day: '2026-12-20' }];
+    const Q = open(B); await Q.go('#g=nfl:' + F.ID); const Hq = scope(await openFold(Q, 'hist'));
+    assert.ok(/Two start times\. +The results archive and the scoreboard do not agree on when this game starts\. It may have been moved\. The earlier of the two is used as the cut-off/.test(Hq), Hq);
+    assert.ok(/Left out\. +2 games of these teams on 2026-12-27 could not be placed before kick-off \(one kicked off under 4 hours earlier and may not have been over; one has no kick-off time\)\. They are in no figure below\./.test(Hq), Hq);
+    assert.ok(/Not in yet\. +1 earlier game of these teams \(2026-12-20\) has no result in the archive yet\. The figures below are missing it\./.test(Hq), Hq);
+    // the first game of a season and a playoff game on the page
+    const C = JSON.parse(JSON.stringify(A)); C.hist.a.opener = true; C.hist.a.season = { n: 0, w: 0, l: 0, t: 0, streak: null, last: null }; C.hist.a.rest = 245; C.hist.a.restFrom = { day: '2026-01-11', season: 2025, sameSeason: false }; C.hist.a.streak.spans = true; C.hist.game.post = true; C.hist.game.neutral = true; C.hist.a.regular = { n: 17, w: 13, l: 4, t: 0 }; C.hist.b.regular = { n: 17, w: 10, l: 7, t: 0 };
+    const Rr = open(C); await Rr.go('#g=nfl:' + F.ID); const rows = tableRows(await openFold(Rr, 'hist'), 'form');
+    eq(rows[1], '2026 season, playoff games so far included | none (0 games): nothing played yet | 9–5 (14 games)'); eq(rows[2], '2026 regular season only | 13–4 | 10–7'); assert.ok(/won 7 in a row, back into an earlier season/.test(rows[3]), rows[3]);
+    assert.ok(/this game is at a neutral site/.test(rows[5])); eq(rows[6].split(' | ')[1], '245 (since the 2025 season: the off-season, not rest)');
+    // a kick-off the archive could not give and the scoreboard did not send: the day, and it says so
+    const D0 = JSON.parse(JSON.stringify(A)); D0.hist.cutoff = { day: '2026-12-27', t: null, from: 'archive', timeKnown: false, conflict: false, other: null, span: 14400 }; const U = open(D0); await U.go('#g=nfl:' + F.ID);
+    assert.ok(/Cut-off\. +The day of the game, 2026-12-27: its kick-off time is not known, so nothing else played that day is counted either way\./.test(scope(await openFold(U, 'hist'))));
+    // the season comparison for a playoff game is the whole regular season, and for a game of another season it is withheld
+    const HEAD2 = 'game_id,season,game_type,week,gameday,weekday,gametime,away_team,away_score,home_team,home_score,location,overtime,espn,stadium';
+    const wc = [HEAD2, ['2026_19_SF_KC', 2026, 'WC', 19, '2026-12-27', 'Sunday', '16:25', 'SF', '', 'KC', '', 'Home', 0, F.ID, 'x'].join(',')].join('\n');
+    const W = await build('live', {}, { archive: wc }); eq([W.desk.ranks.ok, W.desk.ranks.cut, W.desk.ranks.post, W.desk.ranks.why], [true, false, true, null], 'a playoff game in play: the regular season is all before it, so it is shown, uncut');
+    const Pw = open(W); await Pw.go('#g=nfl:' + F.ID); assert.ok(/all of it: this is a playoff game, and no playoff game is in these figures/.test((await openFold(Pw, 'match')).textContent));
+    const old = [HEAD2, ['2024_16_SF_KC', 2024, 'REG', 16, '2026-12-27', 'Sunday', '16:25', 'SF', '', 'KC', '', 'Home', 0, F.ID, 'x'].join(',')].join('\n');
+    const O = await build('live', {}, { archive: old }); eq([O.desk.ranks.ok, O.desk.ranks.why], [false, 'season']); const Po = open(O); await Po.go('#g=nfl:' + F.ID); assert.ok(/the season file that was read is for another season than this game/.test((await openFold(Po, 'match')).textContent));
+    // the route takes a start only when it is a plausible instant
+    await withLibs({ now: () => F.KICK * 1000 }, async (lib) => { const real = global.fetch; global.fetch = F.fetchStub(); try { const Dk = lib('desk');
+      eq((await Dk.history('nfl', F.ID, 'DROP TABLE')).cutoff.from, 'archive'); eq((await Dk.history('nfl', F.ID, '12')).cutoff.from, 'archive'); eq((await Dk.history('nfl', F.ID, String(F.KICK))).cutoff.from, 'scoreboard'); } finally { global.fetch = real; } });
   });
   await check('G4 history on the page: asked for once, only when opened; labelled with its coverage; filters are separate samples', async () => {
     const A = await build('final'); const P = open(A, { mem: { 'ce-gd-folds': JSON.stringify({}) } }); await P.go('#g=nfl:' + F.ID); P.now += 10000; await tick(P, 10000);
