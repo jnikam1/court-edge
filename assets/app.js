@@ -7,7 +7,11 @@
   var el = function (tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = text; return e; };
   var add = function (p) { for (var i = 1; i < arguments.length; i++) if (arguments[i]) p.appendChild(arguments[i]); return p; };
   var has = function (x) { return x !== null && x !== undefined; };
-  var cents = function (x) { return has(x) ? Math.round(x * 100) + '¢' : '–'; };
+  // A price in cents, to the tenth of a cent when it is not a whole one. Kalshi quotes some markets finer than a cent,
+  // and a target can be kept that fine. Rounded to whole cents, a bid between two cents read as the higher one on the
+  // strip beside a valuation that gave it exactly, and an alert armed a fraction above a cent read as that cent and
+  // did not go off there.
+  var cents = function (x) { if (!has(x)) return '–'; var v = Math.round(x * 1000) / 10; return (v === Math.round(v) ? Math.round(v) : v.toFixed(1)) + '¢'; };
   var c1 = function (x) { return (x * 100).toFixed(1) + '¢'; };
   // A price that is acted on or stored (a bid a sale would be recorded at, a level an alert fires at, an exit) is shown
   // as it is: whole cents as "26¢", anything else to a tenth of a cent ("25.6¢"). cents() rounds, and is for estimates.
@@ -194,7 +198,10 @@
   // The logger does not know this phone's push address (403): the push service dropped it, or the logger was reset. No
   // alert on this phone is being pushed, so none may say it is.
   // (...and it holds none of this phone's alerts either, so a removal that was waiting to be confirmed has nothing left to remove.)
-  function subDead() { freshR(); R = R.filter(function (r) { return !r.retire; }); R.forEach(function (r) { r.remote = false; if (r.sync) r.sync = null; }); saveR(); if (Object.keys(G).length) { G = {}; saveG(); } pu.dead = true; if (!(typeof SUB_MOVED === 'string' && pu.msg === SUB_MOVED)) pu.msg = 'Phone alerts have stopped for this phone: its sign-up is no longer valid. Tap "Turn on alerts on this phone" to sign up again.'; if (location.hash === '#alerts') { renderRules(); renderPush(); } }
+  function subDead() { freshR(); R = R.filter(function (r) { return !r.retire; }); R.forEach(function (r) { r.remote = false; if (r.sync) r.sync = null; }); saveR(); if (Object.keys(G).length) { G = {}; saveG(); } pu.dead = true; if (!(typeof SUB_MOVED === 'string' && pu.msg === SUB_MOVED)) pu.msg = 'Phone alerts have stopped for this phone: its sign-up is no longer valid. Tap "Turn on alerts on this phone" to sign up again.'; if (location.hash === '#alerts') { renderRules(); renderPush(); }
+    // Positions shows each position's alert state too. It was not redrawn here, so a position went on reading
+    // "Alert on" (pushed to this phone) after the page had learned the logger no longer knew the phone.
+    else if (location.hash === '#positions' && typeof renderJournal === 'function') renderJournal(true); }
   function syncRule(id) {
     var step = function () { return new Promise(function (done) { withSub(function (sub, lost) {
       freshR(); var r = ruleById(id); var gone = G[id]; var want = !!r && !r.fired && !r.paused && !r.retire;
@@ -424,7 +431,7 @@
       if (!sub && lost) return; // the subscription could not be looked up: nothing is concluded from that
       if (!sub) { var was = R.filter(function (r) { return r.remote || r.sync; }); if (was.length) { was.forEach(function (r) { r.remote = false; r.sync = null; }); saveR(); if (location.hash === '#alerts') renderRules(); } return; }
       lg('/rules/list', { endpoint: sub.endpoint }).then(function (d) {
-        freshR(); pu.dead = false; if (typeof subKnown === 'function' && !subKnown()) subKnown(true); if (typeof d.research === 'boolean' && d.research !== pu.research) { pu.research = d.research; if (location.hash === '#alerts') renderPush(); } // this phone's research choice, as the logger has it
+        freshR(); pu.dead = false; if (typeof genKeep === 'function') genKeep(sub.endpoint, d && d.gen); if (typeof subKnown === 'function' && !subKnown()) subKnown(true); if (typeof d.research === 'boolean' && d.research !== pu.research) { pu.research = d.research; if (location.hash === '#alerts') renderPush(); } // this phone's research choice, as the logger has it
         var by = {}; (d.rules || []).forEach(function (x) { by[x.id] = x; }); var ch = false; var done2 = [];
         R.forEach(function (r) { var x = by[r.id]; var want = !r.fired && !r.paused && !r.retire;
           // An alert being removed (retire): still armed there, the removal is sent again; not armed there, it has done its job.
@@ -436,13 +443,19 @@
           // alert: it is shown as reached, with when, and it cannot be resumed. It used to be shown as plain "Paused",
           // the hit forgotten, and Resume armed it again: the same level was pushed a second time a minute later.
           if (x && x.fired > 0 && !r.fired && r.paused && typeof r.wasRev === 'number' && (x.rev || 0) >= r.wasRev && Math.abs(x.price - r.price) < 1e-9 && x.op === r.op && (!x.ticker || x.ticker === r.ticker)) {
-            r.fired = x.fired; r.late = true; delete r.paused; delete r.wasRev; r.remote = false; r.sync = null; delete r.syncWhy; ch = true; return; }
+            // ...and the pause is still owed to the logger: its copy is switched off (oldThere), which is what cancels a
+            // push for that hit that is still waiting to be sent. A pause that reached the logger in time did cancel
+            // it; one that arrived late left it to go out, for an alert the person had paused.
+            r.fired = x.fired; r.late = true; delete r.paused; delete r.wasRev; r.remote = false; r.sync = null; delete r.syncWhy; r.oldThere = true; ch = true; if (!syncing[r.id]) syncRule(r.id); return; }
           if (x && x.fired && !r.fired && (x.rev || 0) >= (r.rev || 0) && Math.abs(x.price - r.price) < 1e-9 && x.op === r.op) { // (the logger's copy must be at least as new as this one: an alert set again here is not "reached" by the touch before that)
             r.fired = x.fired > 0 ? x.fired : nowS(); r.gone = x.fired < 0; if (x.fired === -2) r.expired = true; else delete r.expired; r.remote = true; r.sync = null; ch = true; return; } // it fired there, as the alert this phone still has (-1: its market closed first; -2: it ran out after four days with the market still open)
           // Reached here already. The logger's copy is left to fire and push on its own only if it IS this alert: the same
           // market, direction and level. One with other terms is an older version (see checkRules), and is switched off.
-          if (r.fired) { var other = !!x && !x.fired && !(x.ticker === r.ticker && x.op === r.op && Math.abs(x.price - r.price) < 1e-9);
-            if (other) { if (!r.oldThere) { r.oldThere = true; ch = true; } if (!syncing[r.id]) syncRule(r.id); } else if (r.oldThere && !syncing[r.id]) { delete r.oldThere; ch = true; }
+          // (An older version that has itself been reached there is switched off too: its push may still be waiting to
+          // be sent, and the removal is what cancels it. A target raised from 80c to 90c while the logger could not be
+          // told, then reached here at 92c, left the logger's 80c hit to be pushed when the push service came back.)
+          if (r.fired) { var other = !!x && !(x.ticker === r.ticker && x.op === r.op && Math.abs(x.price - r.price) < 1e-9);
+            if (other || (r.late && r.oldThere && x)) { if (!r.oldThere) { r.oldThere = true; ch = true; } if (!syncing[r.id]) syncRule(r.id); } /* (late: a pause that is still owed, see above; owed for as long as the logger lists the alert) */ else if (r.oldThere && !syncing[r.id]) { delete r.oldThere; ch = true; }
             return; }
           if (syncing[r.id]) return; // a change is already on its way
           var same = !!x && !x.fired && x.ticker === r.ticker && x.op === r.op && Math.abs(x.price - r.price) < 1e-9;
@@ -496,6 +509,10 @@
   // A stand-in for a matchup that is no longer in the lists, so its alert can still be edited.
   function ruleStub(r) { var m = { event: r.event, a: { name: r.side === 'a' ? r.name : (r.title.split(' v ')[0] || 'Other side') }, b: { name: r.side === 'b' ? r.name : (r.title.split(' v ')[1] || 'Other side') } }; m[r.side].ticker = r.ticker; return m; }
   function alertSheet(m, edit) {
+    // An alert whose own market is on neither side of the game as it is listed now (the listing changed under it) is
+    // edited as the alert it is: its market, its name, no current price. Matched by its old "a" or "b" instead, it
+    // opened on whichever team now sat in that seat, and Save with nothing changed moved a Denver alert to Kansas City.
+    if (edit && edit.ticker && m && ((m.a && m.a.ticker) || (m.b && m.b.ticker)) && !Core.sideOf(m, edit.ticker)) m = ruleStub(edit);
     var pos = J.filter(function (x) { return x.status === 'open' && x.event === m.event; })[0];
     var st = { side: 'a', op: 'bid>=', price: 0.8 };
     var picked = cur.event === m.event && cs.tk ? Core.sideOf(m, cs.tk) : null; // on a matchup page, the team picked there decides, whatever you hold
@@ -2043,11 +2060,12 @@
       // it while this sheet was open (its levels and two new alerts were being saved onto a position already sold), or
       // changed a level. A level changed here AND changed there to something else is a conflict: nothing is saved, the
       // sheet shows what is stored, and the person decides.
-      var mine = { target: !same(st.target, base.target), stop: !same(st.stop, base.stop) }; var cur = null; var clash = null; var y = null; var lv = null;
+      var mine = { target: !same(st.target, base.target), stop: !same(st.stop, base.stop) }; var cur = null; var clash = null; var clashes = []; var y = null; var lv = null;
       var res = updateJ(function (list) {
-        y = rowJ(list, x.id); if (!y || y.status !== 'open') return 'closed';
+        clashes = []; y = rowJ(list, x.id); if (!y || y.status !== 'open') return 'closed';
         cur = { target: has(y.target) ? y.target : null, stop: has(y.stop) ? y.stop : null };
-        ['target', 'stop'].forEach(function (f) { if (mine[f] && !same(cur[f], base[f]) && !same(cur[f], st[f])) clash = clash || f; });
+        ['target', 'stop'].forEach(function (f) { if (mine[f] && !same(cur[f], base[f]) && !same(cur[f], st[f])) clashes.push(f); });
+        clash = clashes[0] || null;
         if (clash) return 'clash';
         lv = { target: mine.target ? st.target : cur.target, stop: mine.stop ? st.stop : cur.stop };
         if (has(lv.target) && lv.target <= y.price) return 'target'; if (has(lv.stop) && lv.stop >= y.price) return 'stop';
@@ -2056,9 +2074,15 @@
         if (res.why === 'closed') { closeSheet(); say('That position is closed', 'It was closed or removed in another tab, so its target and stop were not changed.'); renderJournal(true, true); return; }
         if (res.why === 'target') { say('Check the target', 'The target has to be above the entry price.'); return; }
         if (res.why === 'stop') { say('Check the stop', 'The stop has to be below the entry price.'); return; }
-        if (res.why === 'clash') { // the sheet now starts from what is stored; what was typed in the other box is kept
-          var typed = st[clash]; ['target', 'stop'].forEach(function (f) { if (f === clash || !mine[f]) { st[f] = cur[f]; inp[f].value = show(cur[f]); } }); base = { target: cur.target, stop: cur.stop };
-          say('The ' + clash + ' was changed in another tab', 'It is ' + (has(cur[clash]) ? pe(cur[clash]) : 'not set') + ' there now, and you ' + (has(typed) ? 'entered ' + pe(typed) : 'cleared it') + '. Nothing was saved. The sheet shows what is stored: change it again if you still want to, and tap Save.'); renderJournal(true); return; }
+        if (res.why === 'clash') { // the sheet now starts from what is stored; what was typed in a box that did not clash is kept
+          // EVERY level changed both here and there is named and put back to what is stored. Only the first used to be:
+          // with the target and the stop both changed in the other tab, the sheet said the target had changed, kept the
+          // stop typed here while saying it "shows what is stored", and the next Save wrote that stop over the other
+          // tab's without a word.
+          var told = clashes.map(function (f) { return 'the ' + f + ' is ' + (has(cur[f]) ? pe(cur[f]) : 'not set') + ' there now, and you ' + (has(st[f]) ? 'entered ' + pe(st[f]) : 'cleared it'); });
+          ['target', 'stop'].forEach(function (f) { if (clashes.indexOf(f) >= 0 || !mine[f]) { st[f] = cur[f]; inp[f].value = show(cur[f]); } }); base = { target: cur.target, stop: cur.stop };
+          if (clashes.length > 1) say('The target and the stop were changed in another tab', told.join('; ').replace(/^t/, 'T') + '. Nothing was saved. The sheet shows what is stored: change it again if you still want to, and tap Save.');
+          else say('The ' + clash + ' was changed in another tab', 'It is ' + told[0].split(' is ').slice(1).join(' is ') + '. Nothing was saved. The sheet shows what is stored: change it again if you still want to, and tap Save.'); renderJournal(true); return; }
         sayJ(res); return; }
       x = y; st.target = lv.target; st.stop = lv.stop; freshR(); var own = posRules(x);
       var lost = []; var kept = []; // levels whose alert this device did not keep; and, of those, the ones that still have an alert at the OLD price
@@ -2123,6 +2147,12 @@
       var ok = true;
       [['bid>=', x.target], ['bid<=', x.stop]].forEach(function (o) {
         var mine2 = R.filter(function (r) { return r.pos === x.id && r.op === o[0] && !r.retire; }); var armed = mine2.filter(function (r) { return !r.fired; })[0];
+        // An alert of this position's that was reached on this screen at a level the position no longer has (the
+        // target was raised, the device could not keep the alert's change, and the page then saw the old level) is
+        // switched off: the logger may never have seen that price and still be watching it. The save sheet does the
+        // same; this is the path taken when the sheet's own change to the alert was not stored. 80c stayed armed
+        // beside the new 90c, and was pushed.
+        mine2.filter(function (r) { return r.fired && (!has(o[1]) || Math.abs(r.price - o[1]) > 1e-9); }).forEach(function (r) { if (dropRule(r.id) === false) ok = false; });
         if (!has(o[1])) { if (armed && dropRule(armed.id) === false) ok = false; return; }
         if (armed) { if (Math.abs(armed.price - o[1]) > 1e-9 && !changeRule(armed.id, function (y) { y.price = o[1]; y.created = nowS(); })) ok = false; return; }
         if (mine2.some(function (r) { return r.fired && Math.abs(r.price - o[1]) < 1e-9; })) return; // already reached at this level: nothing is owed
@@ -2220,7 +2250,12 @@
   var OFF_OWED = 'Notifications are off on this phone, but the alert server has not confirmed it, so it still has this phone\'s old sign-up and alerts on record. Tap Turn off to try again; it is also tried each time the app or this tab opens.';
   var offMem = null;
   var offPending = function () { var v = null; try { v = JSON.parse(localStorage.getItem('ce-signoff') || 'null'); } catch (e) { v = null; } return v && typeof v.endpoint === 'string' && v.endpoint ? v : offMem; };
-  var offKeep = function (ep) { offMem = { endpoint: ep, t: Math.floor(Date.now() / 1000) }; try { localStorage.setItem('ce-signoff', JSON.stringify(offMem)); } catch (e) {} };
+  // Which sign-up of an address this phone holds, as the logger named it (gen). A sign-off says which one it means,
+  // so one that is held up on the way cannot remove a sign-up made after it on the same address.
+  var genMem = null;
+  var genOf = function (ep) { var v = genMem; if (!v) { try { v = JSON.parse(localStorage.getItem('ce-subgen') || 'null'); } catch (e) { v = null; } } return v && v.endpoint === ep && typeof v.gen === 'string' && v.gen ? v.gen : undefined; };
+  var genKeep = function (ep, gen) { if (typeof gen !== 'string' || !gen || !ep) return; if (genMem && genMem.endpoint === ep && genMem.gen === gen) return; genMem = { endpoint: ep, gen: gen }; try { localStorage.setItem('ce-subgen', JSON.stringify(genMem)); } catch (e) {} };
+  var offKeep = function (ep) { offMem = { endpoint: ep, t: Math.floor(Date.now() / 1000) }; var g0 = genOf(ep); if (g0) offMem.gen = g0; try { localStorage.setItem('ce-signoff', JSON.stringify(offMem)); } catch (e) {} };
   var offDone = function () { offMem = null; try { localStorage.setItem('ce-signoff', ''); } catch (e) {} };
   // Send the sign-off that is owed, if one is. Never for the address this phone is using NOW: if the phone has since
   // been signed up again and the browser gave it the same address, an old sign-off would remove the new sign-up.
@@ -2229,7 +2264,7 @@
     var p = offPending(); if (!p) return Promise.resolve(false);
     var go = function (cur) {
       if (cur && cur.endpoint === p.endpoint) { offDone(); return false; }
-      return lg('/unsubscribe', { endpoint: p.endpoint }).then(function () { offDone(); return true; }); };
+      return lg('/unsubscribe', { endpoint: p.endpoint, gen: typeof p.gen === 'string' ? p.gen : undefined }).then(function () { offDone(); return true; }); };
     var got = !('serviceWorker' in navigator) ? Promise.resolve(null) : navigator.serviceWorker.getRegistration().then(function (reg) { return reg ? reg.pushManager.getSubscription() : null; });
     var run = got.then(go);
     if (loud) return run;
@@ -2270,7 +2305,7 @@
         .then(function (x) { var fresh = function () { return x[0].pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(x[1].key) }); };
           if (!pu.dead) return fresh(); // an address the logger no longer accepts is given up first, so the browser issues a new one
           return x[0].pushManager.getSubscription().then(function (old) { return old ? old.unsubscribe() : null; }).then(fresh, fresh); })
-        .then(function (sub) { var owed0 = offPending(); if (owed0 && owed0.endpoint === sub.endpoint) offDone(); return lg('/subscribe', { endpoint: sub.endpoint }); })
+        .then(function (sub) { var owed0 = offPending(); if (owed0 && owed0.endpoint === sub.endpoint) offDone(); return lg('/subscribe', { endpoint: sub.endpoint }).then(function (d0) { genKeep(sub.endpoint, d0 && d0.gen); return d0; }); })
         .then(function (d) { subKnown(true); pu.research = !!(d && d.research); pu.msg = 'Alerts are on for this phone. Send a test to check.'; pu.dead = false; freshR(); R.forEach(function (r) { r.remote = false; }); saveR(); pullRules(); loadLogger(); }) // a new sign-up starts with no alerts on the logger: send this phone's
         .catch(function (e) { pu.msg = 'Could not turn alerts on: ' + e.message; renderPush(); });
     });
@@ -2356,7 +2391,7 @@
         var o = s.out || {}; var bits = []; var say1 = function (n, one, many) { if (n) bits.push(n + ' ' + (n === 1 ? one : many)); };
         say1(o.target, 'sold at its target', 'sold at their target'); say1(o.settledWon, 'held and won', 'held and won'); say1(o.settledLost, 'held and lost', 'held and lost'); say1(o.settledOther, 'settled at a set amount', 'settled at a set amount');
         say1(o.timeoutUp, 'timed out ahead', 'timed out ahead'); say1(o.timeoutDown, 'timed out behind', 'timed out behind'); say1(o.cancelled, 'cancelled by its own stop', 'cancelled by their own stop');
-        var left = []; if (o.missed) left.push(o.missed + ' with no sellable quote at the exit'); if (o.void) left.push(o.void + ' never priced'); if (o.flagged) left.push(o.flagged + ' opened from an input later corrected');
+        var left = []; if (o.missed) left.push(o.missed + ' with no sellable quote at the exit'); if (o.void) left.push(o.void + ' never priced'); if (o.flagged) left.push(o.flagged + ' opened from an input later corrected'); if (o.unconfirmed) left.push(o.unconfirmed + ' settled with the result not yet confirmed by Kalshi');
         // How they ended and whether they made money are two different counts. A target can be reached at a loss once
         // both fees are paid, so "sold at its target" is never read as "profitable".
         // A wallet add is a mark, not a trade: the price an hour later against the price when it was seen, with no fee,

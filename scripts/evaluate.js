@@ -67,18 +67,22 @@ function normalise(rows) {
   for (const r of rows) {
     if (!r || typeof r !== 'object') { skipped++; continue; }
     const fromLog = r.status !== undefined && r.entry !== undefined; // a row from the logger's /signals
-    const outcome = fromLog ? (r.status === 'settled' && (r.exit === 0 || r.exit === 1) ? r.exit : null) : (r.outcome === 0 || r.outcome === 1 ? r.outcome : null);
+    // A settled row from the logger that says its result was asked about and could not be confirmed with the exchange
+    // (asked set, verified not 1) has no outcome to score and no net to count: the logger asks Kalshi again, and the
+    // answer can turn a recorded win into a loss. It was scored as it stood. (The scoreboard's rule: core.outcome.)
+    const unconfirmed = fromLog && r.status === 'settled' && r.verified !== 1 && typeof r.asked === 'number' && r.asked > 0 && !!r.ticker && r.setup !== 'whale_add';
+    const outcome = fromLog ? (r.status === 'settled' && !unconfirmed && (r.exit === 0 || r.exit === 1) ? r.exit : null) : (r.outcome === 0 || r.outcome === 1 ? r.outcome : null);
     const model = Number(r.model); const market = Number(fromLog ? r.entry : r.market); const t = timeOf(r.t); const event = r.event || r.card || null;
     // A plan the logger opened WITHOUT a probability (the money-flow tests, the favourites record) has nothing for the
     // probability scores, but how it ended is still a result. It is kept for the plan summary only (noModel) instead
     // of being dropped as unreadable, which hid every such plan's ending.
     const planOnly = fromLog && (r.model === null || r.model === undefined) && t !== null && !!event && market > 0 && market < 1;
-    if (planOnly) { out.push({ t, event: String(event), model: null, market, outcome, ask: null, eligible: false, flagged: !!r.flag, noModel: true, status: r.status, net: typeof r.net === 'number' && Number.isFinite(r.net) ? r.net : null }); continue; }
+    if (planOnly) { out.push({ t, event: String(event), model: null, market, outcome, ask: null, eligible: false, flagged: !!r.flag, noModel: true, status: unconfirmed ? 'unconfirmed' : r.status, net: !unconfirmed && typeof r.net === 'number' && Number.isFinite(r.net) ? r.net : null }); continue; }
     if (t === null || !event || !(model > 0 && model < 1) || !(market > 0 && market < 1)) { skipped++; continue; }
     const ask = fromLog ? Number(r.entry) : r.ask === undefined || r.ask === null ? null : Number(r.ask);
     const row = { t, event: String(event), model, market, outcome, ask: ask !== null && ask > 0 && ask < 1 ? ask : null, eligible: r.eligible !== false && !r.flag, flagged: !!r.flag };
     if (r.corrected) row.corrected = true; if (r.pit === false) row.pit = false; if (r.unresolved) row.unresolved = String(r.unresolved);
-    if (fromLog) { row.status = r.status; row.net = typeof r.net === 'number' && Number.isFinite(r.net) ? r.net : null; }
+    if (fromLog) { row.status = unconfirmed ? 'unconfirmed' : r.status; row.net = !unconfirmed && typeof r.net === 'number' && Number.isFinite(r.net) ? r.net : null; }
     out.push(row);
   }
   return { rows: out, skipped };
@@ -262,7 +266,12 @@ function example() {
 
 if (require.main === module) {
   const file = process.argv.slice(2).find((a) => !a.startsWith('--') && Number.isNaN(Number(a)));
-  const readAny = (f) => { const text = fs.readFileSync(f, 'utf8').trim(); return text.startsWith('[') || (text.startsWith('{') && !/\n\s*\{/.test(text)) ? JSON.parse(text) : text.split('\n').filter(Boolean).map((l) => JSON.parse(l)); };
+  // One JSON value (a list, or one object, however it is laid out), or one JSON object a line. The file is tried as
+  // one value first. It used to be guessed from its shape: an object printed over several lines with another object
+  // inside it was taken for a file of lines, and the logger's own /games answer, saved with indentation, could not
+  // be read at all.
+  const parseAny = (text) => { const t = String(text).trim(); try { return JSON.parse(t); } catch (e) { return t.split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l)); } };
+  const readAny = (f) => parseAny(fs.readFileSync(f, 'utf8'));
   if (flag('example') || process.argv.indexOf('--example') === 2) {
     console.log('SYNTHETIC EXAMPLE. Made-up records from a seeded generator. These numbers describe the generator, not any market.');
     console.log(JSON.stringify(evaluate(example(), { split: arg('split', 0.7), seed: arg('seed', 1) }), null, 1));
@@ -276,7 +285,9 @@ if (require.main === module) {
     console.log('Empirical results unavailable: no dataset was given.');
     console.log('This repository does not contain the dated, held-out observations an accuracy claim needs. Collect them (see the header of this file for the fields), then run: node scripts/evaluate.js <records.json>. For the output format: node scripts/evaluate.js --example');
   } else {
-    let rows; try { const text = fs.readFileSync(file, 'utf8').trim(); rows = text.startsWith('[') || text.startsWith('{') && !/\n\s*\{/.test(text) ? JSON.parse(text) : text.split('\n').filter(Boolean).map((l) => JSON.parse(l)); if (!Array.isArray(rows)) rows = rows.signals || rows.rows || rows.records || []; }
+    // (The logger's /signals answer keeps the quiet setups in a list of their own, "tracked": they are plans too, and
+    // were left out of the plan summary when the answer was scored as it came.)
+    let rows; try { rows = parseAny(fs.readFileSync(file, 'utf8')); if (!Array.isArray(rows)) rows = Array.isArray(rows.signals) ? rows.signals.concat(Array.isArray(rows.tracked) ? rows.tracked : []) : rows.rows || rows.records || []; }
     catch (e) { console.error('Could not read ' + file + ': ' + (e && e.message)); process.exit(1); }
     console.log(JSON.stringify(evaluate(rows, { split: arg('split', 0.7), seed: arg('seed', 1) }), null, 1));
   }

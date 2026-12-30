@@ -11,7 +11,7 @@
   var el = function (tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = text; return e; };
   var add = function (p) { for (var i = 1; i < arguments.length; i++) if (arguments[i]) p.appendChild(arguments[i]); return p; };
   var has = function (x) { return typeof x === 'number' && isFinite(x); };
-  var cents = function (x) { return has(x) ? Math.round(x * 100) + '¢' : '–'; };
+  var cents = function (x) { if (!has(x)) return '–'; var v = Math.round(x * 1000) / 10; return (v === Math.round(v) ? Math.round(v) : v.toFixed(1)) + '¢'; }; /* to the tenth of a cent when the price is not a whole one, as on the rest of the app */
   var pe = function (x) { return !has(x) ? '–' : Math.abs(x * 100 - Math.round(x * 100)) > 1e-6 ? (Math.round(x * 1000) / 10).toFixed(1) + '¢' : cents(x); }; // a price that could be acted on is shown exactly
   var nowS = function () { return Math.floor(Date.now() / 1000); };
   var clockOf = function (t) { return has(t) ? new Date(t * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '–'; };

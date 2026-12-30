@@ -29,7 +29,7 @@ const r2 = (x) => Math.round(x * 100) / 100;
 const r3 = (x) => Math.round(x * 1000) / 1000;
 const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
 const mid = (b, a) => (num(b) !== null && num(a) !== null && a > 0 ? (b + a) / 2 : null);
-export const cents = (x) => Math.round(x * 100) + '¢';
+export const cents = (x) => { const v = Math.round(x * 1000) / 10; return (v === Math.round(v) ? Math.round(v) : v.toFixed(1)) + '¢'; }; // to the tenth of a cent when the price is not a whole one
 
 // When a plan opened now must be out: now plus the setup's life, or null for a setup that is held to the result.
 export const exitBy = (setup, now) => { const S = SETUPS[setup]; return S && S.life ? now + S.life : null; };
@@ -319,6 +319,7 @@ export function summarize(rows) {
     if (o.kind === 'open') { s.open++; continue; }
     if (o.kind === 'void') { s.out.void++; continue; }
     if (o.kind === 'missed') { s.out.missed++; continue; }
+    if (o.kind === 'unconfirmed') { s.out.unconfirmed = (s.out.unconfirmed || 0) + 1; continue; } // settled, and Kalshi has not been heard to confirm it: shown as a count, in no score (core.outcome)
     if (o.result === 'none') continue;
     s.n++; s.net += r.net; if (num(r.t) !== null) { s.from = s.from === null ? r.t : Math.min(s.from, r.t); const e = num(r.exit_t) !== null ? r.exit_t : r.t; s.to = s.to === null ? e : Math.max(s.to, e); }
     if (o.result === 'won') s.won++; else if (o.result === 'lost') s.lost++; else s.flat++;

@@ -158,12 +158,19 @@
   //   won / lost / flat   by the sign of net
   //   none                no result: still open, never priced, no sellable quote at the exit, or opened from an input
   //                       that was later corrected (flag)
+  //   unconfirmed         settled, on a result the logger went back to check with Kalshi and could not (asked is
+  //                       set and verified is not 1: a row from before results were tied to the exchange, asked about
+  //                       while Kalshi did not answer). It is asked again, a few a run, and counts from the moment
+  //                       Kalshi confirms or corrects it. It used to go on being counted as it stood: a win on the
+  //                       scoreboard that Kalshi, once it answered, said was a loss. (A row that has not been asked
+  //                       about yet is counted as recorded; a wallet mark is not a Kalshi result.)
   function outcome(r) {
     if (!r) return { result: 'none', kind: 'none' };
-    var kind = r.flag ? 'excluded' : r.status === 'open' ? 'open' : r.status === 'void' ? 'void' : r.status === 'missed' ? 'missed'
+    var unconfirmed = r.status === 'settled' && r.verified !== 1 && typeof r.asked === 'number' && r.asked > 0 && !!r.ticker && r.setup !== 'whale_add';
+    var kind = r.flag ? 'excluded' : unconfirmed ? 'unconfirmed' : r.status === 'open' ? 'open' : r.status === 'void' ? 'void' : r.status === 'missed' ? 'missed'
       : r.status === 'target' ? 'target' : r.status === 'invalid' ? 'cancelled'
       : r.status === 'settled' ? (r.exit === 1 ? 'settledWon' : r.exit === 0 ? 'settledLost' : 'settledOther') : 'timeout';
-    var net = num(r.net); var counted = !r.flag && kind !== 'open' && kind !== 'void' && kind !== 'missed' && net !== null;
+    var net = num(r.net); var counted = !r.flag && kind !== 'open' && kind !== 'void' && kind !== 'missed' && kind !== 'unconfirmed' && net !== null;
     return { kind: kind, result: !counted ? 'none' : net > 0 ? 'won' : net < 0 ? 'lost' : 'flat', net: counted ? net : null };
   }
   // Does a point feed's games-per-set agree with the scoreboard on EVERY set? ga, gb: games won by a and by b, one
