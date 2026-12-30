@@ -12,7 +12,7 @@ const settle = async (n) => { for (let k = 0; k < (n || 8); k++) await turn(); }
 // S.hooks: failBatch(list) / failRun(sql) / failBind(sql, args) to make the database fail, onKalshi(url) to act while Kalshi is
 // answering, onPush(url) to hold a push open, kalshiFail(url) for a 503, omit(ticker) to leave one out of a good answer.
 async function logger(tag, opts) {
-  const o = opts || {}; const db = new sqlite.DatabaseSync(':memory:'); const hooks = {};
+  const o = opts || {}; const db = o.db || new sqlite.DatabaseSync(':memory:'); const hooks = {}; // o.db: the database of an earlier logger, for a worker started again
   const st = (sql, args) => ({ bind: (...a) => st(sql, a), sql, first: async () => db.prepare(sql).get(...args) || null, all: async () => ({ results: db.prepare(sql).all(...args) }), run: async () => db.prepare(sql).run(...args), go: () => db.prepare(sql).run(...args) });
   // failBind(sql, args): fail one statement by what it is bound to (one key of the kv table, say), not only by its text
   const bound = (sql, args) => { if (!(hooks.failBind && hooks.failBind(sql, args))) return st(sql, args); const boom = async () => { throw new Error('D1_ERROR: storage temporarily unavailable'); }; return { run: boom, first: boom, all: boom, go: () => { throw new Error('D1_ERROR: storage temporarily unavailable'); }, sql }; };
@@ -102,7 +102,10 @@ function page(opts) {
         if (P.logFail && P.logFail(pth)) return { ok: false, status: 503, json: async () => ({ error: 'unavailable' }) };
         const r = init && init.body ? await P.log.post(pth, JSON.parse(init.body)) : { status: 200, body: await P.log.get(pth) }; return { ok: r.status < 400, status: r.status, json: async () => r.body }; }
       const body = P.api(new URL(u, 'https://app.local/'), P); if (body instanceof Error) throw body; return { ok: true, status: 200, json: async () => JSON.parse(JSON.stringify(body)) }; };
-  vm.runInNewContext(fs.readFileSync(path.join(root, 'assets', 'app.js'), 'utf8'), ctx);
+  // The page loads core.js, game.js, desk.js and app.js in that order. o.desk === false leaves the desk out, which is
+  // how the page runs wherever those two files have not arrived (an old cached shell): everything else must still work.
+  if (o.desk !== false) { view.CourtGame = require(path.join(root, 'assets', 'game.js')); vm.createContext(ctx); vm.runInContext(fs.readFileSync(path.join(root, 'assets', 'desk.js'), 'utf8'), ctx); vm.runInContext(fs.readFileSync(path.join(root, 'assets', 'app.js'), 'utf8'), ctx); }
+  else vm.runInNewContext(fs.readFileSync(path.join(root, 'assets', 'app.js'), 'utf8'), ctx);
   P.document = document; P.view = view; P.location = location;
   // Wait until the page has gone quiet: no request on its way for several turns in a row.
   // (Bounded by real time, not by a count of turns: a request to the logger hashes the phone's address on another

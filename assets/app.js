@@ -1,10 +1,17 @@
 (function () {
   var LIST_MS = 15000, DETAIL_MS = 10000, WHALE_MS = 120000;
+  // The game desk (assets/game.js and assets/desk.js). Loaded before this file; where it is not, the lists and the
+  // market pages work as they did and the desk's own screens are simply absent.
+  var Game = window.CourtGame || null; var Desk = window.CourtDesk || null;
   var $ = function (id) { return document.getElementById(id); };
   var el = function (tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = text; return e; };
   var add = function (p) { for (var i = 1; i < arguments.length; i++) if (arguments[i]) p.appendChild(arguments[i]); return p; };
   var has = function (x) { return x !== null && x !== undefined; };
-  var cents = function (x) { return has(x) ? Math.round(x * 100) + '¢' : '–'; };
+  // A price in cents, to the tenth of a cent when it is not a whole one. Kalshi quotes some markets finer than a cent,
+  // and a target can be kept that fine. Rounded to whole cents, a bid between two cents read as the higher one on the
+  // strip beside a valuation that gave it exactly, and an alert armed a fraction above a cent read as that cent and
+  // did not go off there.
+  var cents = function (x) { if (!has(x)) return '–'; var v = Math.round(x * 1000) / 10; return (v === Math.round(v) ? Math.round(v) : v.toFixed(1)) + '¢'; };
   var c1 = function (x) { return (x * 100).toFixed(1) + '¢'; };
   // A price that is acted on or stored (a bid a sale would be recorded at, a level an alert fires at, an exit) is shown
   // as it is: whole cents as "26¢", anything else to a tenth of a cent ("25.6¢"). cents() rounds, and is for estimates.
@@ -25,9 +32,10 @@
   // already arrived is not handed out again as if it were new: the next caller asks again (the server's own few-second
   // cache keeps that cheap).
   var inflight = {};
-  var get = function (url) {
+  var get = function (url, o) { // o.signal: the caller gave up (another game was opened): the request is dropped, not left to finish
     var hit = inflight[url]; if (hit) return hit.p;
     var ctl = typeof AbortController === 'function' ? new AbortController() : null; var timer = ctl ? setTimeout(function () { ctl.abort(); }, 12000) : null;
+    if (ctl && o && o.signal && typeof o.signal.addEventListener === 'function') o.signal.addEventListener('abort', function () { ctl.abort(); });
     var p = fetch(url, { cache: 'no-store', signal: ctl ? ctl.signal : undefined }).then(function (r) { return r.json(); }).then(function (d) { if (d && d.error) throw new Error(d.error); lastOk = Date.now(); if (url.indexOf('/api/sports') === 0) noteTeams(d); return d; });
     var done = function () { if (timer) clearTimeout(timer); }; p.then(done, done);
     var clear = function () { if (inflight[url] && inflight[url].p === p) delete inflight[url]; }; inflight[url] = { p: p }; p.then(clear, clear);
@@ -37,6 +45,7 @@
   // ---------- list ----------
   function stateText(m) {
     var w1 = m.set1 && m.set1.winner ? last(m[m.set1.winner].name) : null;
+    if (m.paused && m.state !== 'closing') return 'Stopped' + (m.state === 'set2' ? ' in set 2' : m.state === 'decider' ? ' in the deciding set' : m.state === 'set1' ? ' in set 1' : ''); // the scoreboard says it has started and is not in play
     if (m.state === 'set2') return (m.inWindow ? 'Set break · ' : 'Set 2 · ') + 'set 1 to ' + w1 + (has(m.since) ? ' · ' + mins(m.since) : '');
     if (m.state === 'decider') return 'Deciding set';
     if (m.state === 'closing') return 'Finished · settling';
@@ -115,7 +124,12 @@
   var W = store('ce-watch', {});                       // saved matches: event -> { t, title }
   var R = store('ce-rules', []); if (!Array.isArray(R)) R = [];   // price alerts
   var mine = 0;                                        // price alerts that fired and have not been looked at
-  function toggleWatch(ev, title) { if (W[ev]) delete W[ev]; else W[ev] = { t: nowS(), title: title }; keep('ce-watch', W); }
+  // The saved list is one record shared by every tab, and each tab keeps a copy. A change is made to what is STORED
+  // at the moment of the tap, not to this tab's copy: a tab open since the morning used to write its morning list
+  // back, and every game saved in another tab since was gone. freshW: take the stored list (when it can be read as
+  // one) in place of the copy. A change the device does not keep is undone on screen and said.
+  function freshW() { var raw; try { raw = localStorage.getItem('ce-watch'); } catch (e) { return false; } if (raw === null) { W = {}; return true; } try { var v = JSON.parse(raw); if (v && typeof v === 'object' && !Array.isArray(v)) { W = v; return true; } } catch (e) { /* not a list: this tab's copy stands */ } return false; }
+  function toggleWatch(ev, title) { freshW(); var was = W[ev]; if (was) delete W[ev]; else W[ev] = { t: nowS(), title: title }; if (!keep('ce-watch', W)) { if (was) W[ev] = was; else delete W[ev]; say('Not saved', STORE_FAIL); } }
   var openRules = function (ev) { freshR(); return R.filter(function (r) { return !r.fired && !r.paused && !r.retire && (!ev || r.event === ev); }); };
   var G = {}; try { G = JSON.parse(localStorage.getItem('ce-rules-gone') || '{}') || {}; } catch (e) { G = {}; } if (typeof G !== 'object' || Array.isArray(G)) G = {}; // alerts removed here that the logger has not yet confirmed removing: id -> { rev, t }
   // Every tab of the app shares this storage, and a tab left open keeps its own copy in memory. So before this tab reads
@@ -161,7 +175,7 @@
 
   function say(title, body, go) { // the banner at the top of the screen
     var t = $('toast'); t.replaceChildren(); add(t, el('b', '', title), body ? el('span', '', body) : null); t.dataset.go = go || ''; t.hidden = false;
-    var lv = $('live'); if (lv) lv.textContent = title + (body ? '. ' + body : ''); // announced to a screen reader as well as shown
+    var lv = $('srLive'); if (lv) lv.textContent = title + (body ? '. ' + body : ''); // announced to a screen reader as well as shown. (This used to write to the element called "live", which is also the name of the Live list on Discover: in a browser the first of the two is found, so every banner wiped the list of games in play until the next refresh.)
     clearTimeout(al.hide); al.hide = setTimeout(function () { t.hidden = true; }, go ? 15000 : 4000);
   }
   // This phone's push subscription, or null when phone alerts are off.
@@ -184,7 +198,10 @@
   // The logger does not know this phone's push address (403): the push service dropped it, or the logger was reset. No
   // alert on this phone is being pushed, so none may say it is.
   // (...and it holds none of this phone's alerts either, so a removal that was waiting to be confirmed has nothing left to remove.)
-  function subDead() { freshR(); R = R.filter(function (r) { return !r.retire; }); R.forEach(function (r) { r.remote = false; if (r.sync) r.sync = null; }); saveR(); if (Object.keys(G).length) { G = {}; saveG(); } pu.dead = true; pu.msg = 'Phone alerts have stopped for this phone: its sign-up is no longer valid. Tap "Turn on alerts on this phone" to sign up again.'; if (location.hash === '#alerts') { renderRules(); renderPush(); } }
+  function subDead() { freshR(); R = R.filter(function (r) { return !r.retire; }); R.forEach(function (r) { r.remote = false; if (r.sync) r.sync = null; }); saveR(); if (Object.keys(G).length) { G = {}; saveG(); } pu.dead = true; if (!(typeof SUB_MOVED === 'string' && pu.msg === SUB_MOVED)) pu.msg = 'Phone alerts have stopped for this phone: its sign-up is no longer valid. Tap "Turn on alerts on this phone" to sign up again.'; if (location.hash === '#alerts') { renderRules(); renderPush(); }
+    // Positions shows each position's alert state too. It was not redrawn here, so a position went on reading
+    // "Alert on" (pushed to this phone) after the page had learned the logger no longer knew the phone.
+    else if (location.hash === '#positions' && typeof renderJournal === 'function') renderJournal(true); }
   function syncRule(id) {
     var step = function () { return new Promise(function (done) { withSub(function (sub, lost) {
       freshR(); var r = ruleById(id); var gone = G[id]; var want = !!r && !r.fired && !r.paused && !r.retire;
@@ -414,19 +431,31 @@
       if (!sub && lost) return; // the subscription could not be looked up: nothing is concluded from that
       if (!sub) { var was = R.filter(function (r) { return r.remote || r.sync; }); if (was.length) { was.forEach(function (r) { r.remote = false; r.sync = null; }); saveR(); if (location.hash === '#alerts') renderRules(); } return; }
       lg('/rules/list', { endpoint: sub.endpoint }).then(function (d) {
-        freshR(); pu.dead = false; if (typeof d.research === 'boolean' && d.research !== pu.research) { pu.research = d.research; if (location.hash === '#alerts') renderPush(); } // this phone's research choice, as the logger has it
+        freshR(); pu.dead = false; if (typeof genKeep === 'function') genKeep(sub.endpoint, d && d.gen); if (typeof subKnown === 'function' && !subKnown()) subKnown(true); if (typeof d.research === 'boolean' && d.research !== pu.research) { pu.research = d.research; if (location.hash === '#alerts') renderPush(); } // this phone's research choice, as the logger has it
         var by = {}; (d.rules || []).forEach(function (x) { by[x.id] = x; }); var ch = false; var done2 = [];
         R.forEach(function (r) { var x = by[r.id]; var want = !r.fired && !r.paused && !r.retire;
           // An alert being removed (retire): still armed there, the removal is sent again; not armed there, it has done its job.
           // (Listed at all, armed or not: an alert that has been reached there can still have its push waiting to be
           // sent, and the removal is what cancels it. Only when the logger no longer lists it has the removal done its job.)
           if (r.retire) { if (x) { if (!syncing[r.id]) syncRule(r.id); } else if (!syncing[r.id]) { done2.push(r.id); ch = true; } return; }
+          // Paused here, and reached there first. The pause was tapped while the logger could not be told; the logger
+          // still had the alert armed and it was reached (and pushed) before the pause arrived. That is a hit of THIS
+          // alert: it is shown as reached, with when, and it cannot be resumed. It used to be shown as plain "Paused",
+          // the hit forgotten, and Resume armed it again: the same level was pushed a second time a minute later.
+          if (x && x.fired > 0 && !r.fired && r.paused && typeof r.wasRev === 'number' && (x.rev || 0) >= r.wasRev && Math.abs(x.price - r.price) < 1e-9 && x.op === r.op && (!x.ticker || x.ticker === r.ticker)) {
+            // ...and the pause is still owed to the logger: its copy is switched off (oldThere), which is what cancels a
+            // push for that hit that is still waiting to be sent. A pause that reached the logger in time did cancel
+            // it; one that arrived late left it to go out, for an alert the person had paused.
+            r.fired = x.fired; r.late = true; delete r.paused; delete r.wasRev; r.remote = false; r.sync = null; delete r.syncWhy; r.oldThere = true; ch = true; if (!syncing[r.id]) syncRule(r.id); return; }
           if (x && x.fired && !r.fired && (x.rev || 0) >= (r.rev || 0) && Math.abs(x.price - r.price) < 1e-9 && x.op === r.op) { // (the logger's copy must be at least as new as this one: an alert set again here is not "reached" by the touch before that)
             r.fired = x.fired > 0 ? x.fired : nowS(); r.gone = x.fired < 0; if (x.fired === -2) r.expired = true; else delete r.expired; r.remote = true; r.sync = null; ch = true; return; } // it fired there, as the alert this phone still has (-1: its market closed first; -2: it ran out after four days with the market still open)
           // Reached here already. The logger's copy is left to fire and push on its own only if it IS this alert: the same
           // market, direction and level. One with other terms is an older version (see checkRules), and is switched off.
-          if (r.fired) { var other = !!x && !x.fired && !(x.ticker === r.ticker && x.op === r.op && Math.abs(x.price - r.price) < 1e-9);
-            if (other) { if (!r.oldThere) { r.oldThere = true; ch = true; } if (!syncing[r.id]) syncRule(r.id); } else if (r.oldThere && !syncing[r.id]) { delete r.oldThere; ch = true; }
+          // (An older version that has itself been reached there is switched off too: its push may still be waiting to
+          // be sent, and the removal is what cancels it. A target raised from 80c to 90c while the logger could not be
+          // told, then reached here at 92c, left the logger's 80c hit to be pushed when the push service came back.)
+          if (r.fired) { var other = !!x && !(x.ticker === r.ticker && x.op === r.op && Math.abs(x.price - r.price) < 1e-9);
+            if (other || (r.late && r.oldThere && x)) { if (!r.oldThere) { r.oldThere = true; ch = true; } if (!syncing[r.id]) syncRule(r.id); } /* (late: a pause that is still owed, see above; owed for as long as the logger lists the alert) */ else if (r.oldThere && !syncing[r.id]) { delete r.oldThere; ch = true; }
             return; }
           if (syncing[r.id]) return; // a change is already on its way
           var same = !!x && !x.fired && x.ticker === r.ticker && x.op === r.op && Math.abs(x.price - r.price) < 1e-9;
@@ -451,7 +480,7 @@
     if (!R.length) { box.appendChild(el('div', 'empty', 'No price alerts yet. Tap the bell on any match, pick a side and a price, and you are told when it gets there.')); return; }
     var chipOf = function (r) {
       if (r.retire) return r.sync === 'failed' ? 'Removed here, not confirmed' : 'Removing…';
-      if (r.fired) return r.gone ? (r.expired ? 'Expired after 4 days' : 'Market closed first') : 'Reached ' + ago(r.fired);
+      if (r.fired) return r.gone ? (r.expired ? 'Expired after 4 days' : 'Market closed first') : 'Reached ' + ago(r.fired) + (r.late ? ', before your pause got through' : '');
       if (r.paused) return r.sync === 'failed' ? 'Paused here, not confirmed' : r.sync === 'pending' ? 'Pausing…' : 'Paused';
       return r.remote ? 'On: push to this device' : r.sync === 'pending' ? 'Saving…' : r.sync === 'failed' ? 'Not saved to the alert server' : r.sync === 'conflict' ? (has(r.serverPrice) && Math.abs(r.serverPrice - r.price) > 1e-9 ? 'Not saved: the alert server has ' + cents(r.serverPrice) : 'Changed in another tab') : 'On: only while the app is open';
     };
@@ -466,7 +495,7 @@
       // Each button acts on the alert as the shared storage has it at the moment of the tap, found again by id.
       if (!r.fired) {
         btn('Edit', function () { freshR(); var now = ruleById(id); if (!now) { renderRules(); return; } alertSheet(Q.by[now.event] || ruleStub(now), now); });
-        btn(r.paused ? 'Resume' : 'Pause', function () { var to = !r.paused; if (!changeRule(id, function (x) { x.paused = to; delete x.elsewhere; delete x.syncWhy; }) && ruleById(id)) say('Not saved', STORE_FAIL); renderRules(); refreshMarks(); });
+        btn(r.paused ? 'Resume' : 'Pause', function () { var to = !r.paused; if (!changeRule(id, function (x) { x.paused = to; if (to) x.wasRev = x.rev || 0; else delete x.wasRev; delete x.elsewhere; delete x.syncWhy; }) && ruleById(id)) say('Not saved', STORE_FAIL); renderRules(); refreshMarks(); }); // wasRev: the version of the alert the pause is meant to switch off (see pullRules)
       }
       btn('Delete', function () { if (dropRule(id) === false) say('Not saved', STORE_FAIL); renderRules(); refreshMarks(); });
       if (r.fired && (!r.gone || r.expired)) { var again = el('button', '', 'Set again'); again.type = 'button'; again.addEventListener('click', function () { changeRule(id, function (x) { x.fired = null; delete x.gone; delete x.expired; x.created = nowS(); }); renderRules(); }); seg.appendChild(again); } // an alert that ran out with its market still open can be set again; one whose market closed cannot
@@ -480,10 +509,19 @@
   // A stand-in for a matchup that is no longer in the lists, so its alert can still be edited.
   function ruleStub(r) { var m = { event: r.event, a: { name: r.side === 'a' ? r.name : (r.title.split(' v ')[0] || 'Other side') }, b: { name: r.side === 'b' ? r.name : (r.title.split(' v ')[1] || 'Other side') } }; m[r.side].ticker = r.ticker; return m; }
   function alertSheet(m, edit) {
+    // An alert whose own market is on neither side of the game as it is listed now (the listing changed under it) is
+    // edited as the alert it is: its market, its name, no current price. Matched by its old "a" or "b" instead, it
+    // opened on whichever team now sat in that seat, and Save with nothing changed moved a Denver alert to Kansas City.
+    if (edit && edit.ticker && m && ((m.a && m.a.ticker) || (m.b && m.b.ticker)) && !Core.sideOf(m, edit.ticker)) m = ruleStub(edit);
     var pos = J.filter(function (x) { return x.status === 'open' && x.event === m.event; })[0];
     var st = { side: 'a', op: 'bid>=', price: 0.8 };
     var picked = cur.event === m.event && cs.tk ? Core.sideOf(m, cs.tk) : null; // on a matchup page, the team picked there decides, whatever you hold
-    if (edit) { st.side = sideNow(edit, m) || edit.side; st.op = edit.op; st.price = edit.price; }
+    // An alert being edited: what it was when this sheet opened (base). Save writes only what was changed in THIS sheet,
+    // onto the alert as it is stored at that moment. A sheet opened at 80¢ in one tab, with the alert since moved to 90¢
+    // in another, used to write its own 80¢ back with a newer stamp when Save was tapped: the logger re-armed 80¢ and
+    // pushed at 81¢. The same field changed in both places is a conflict: nothing is saved, and the sheet shows what is stored.
+    var base = null;
+    if (edit) { st.side = sideNow(edit, m) || edit.side; st.op = edit.op; st.price = edit.price; base = { side: st.side, op: st.op, price: st.price }; }
     else if (pos && sideNow(pos, m) && (!picked || picked === sideNow(pos, m))) { st.side = sideNow(pos, m); st.price = pos.target || defTarget(pos.price); }
     else {
       var a = has(m.a.bid) ? m.a.bid : 0, b = has(m.b.bid) ? m.b.bid : 0; var lead = picked || (a >= b ? 'a' : 'b'); var hi = lead === 'a' ? a : b;
@@ -499,7 +537,16 @@
       add(step, bump(-5), bump(-1), el('div', 'v', cents(st.price)), bump(1), bump(5));
       var go = el('button', 'go pri', edit ? 'Save changes' : 'Create alert'); go.type = 'button';
       go.addEventListener('click', function () { var r; if (st.done || sheetKey !== myKey) return;
-        if (edit) { freshR(); if (!ruleById(edit.id)) { closeSheet(); say('That alert is gone', 'It was removed in another tab.'); if (location.hash === '#alerts') renderRules(); return; }
+        if (edit) { freshR(); var stored = ruleById(edit.id); if (!stored || stored.retire) { closeSheet(); say('That alert is gone', 'It was removed in another tab.'); if (location.hash === '#alerts') renderRules(); return; }
+          var curS = { side: sideNow(stored, m) || stored.side, op: stored.op, price: stored.price }; var differs = function (f, x, y) { return f === 'price' ? Math.abs(x - y) > 1e-9 : x !== y; };
+          var F3 = ['side', 'op', 'price']; var mine = {}; var moved = {}; F3.forEach(function (f) { mine[f] = differs(f, st[f], base[f]); moved[f] = differs(f, curS[f], base[f]); });
+          var clash = F3.filter(function (f) { return mine[f] && moved[f] && differs(f, curS[f], st[f]); });
+          if (clash.length || (stored.fired && !edit.fired)) { // changed here and there, or reached since this sheet opened
+            F3.forEach(function (f) { st[f] = curS[f]; }); base = { side: curS.side, op: curS.op, price: curS.price };
+            if (stored.fired && !edit.fired) { closeSheet(); say('That alert was reached', ruleText(stored) + '. Nothing was changed.'); if (location.hash === '#alerts') renderRules(); return; }
+            draw(); say('Changed in another tab', 'This alert is now "' + ruleText(stored) + '" there. Nothing was saved. The sheet shows what is stored: change it again if you still want to, then save.'); return; }
+          F3.forEach(function (f) { if (!mine[f]) st[f] = curS[f]; }); // what this sheet did not touch stays as it is stored
+          if (!mine.side && !mine.op && !mine.price && (moved.side || moved.op || moved.price)) { st.done = true; closeSheet(); say('Alert left as it is', 'It was changed in another tab to "' + ruleText(stored) + '", and nothing was changed here.'); if (location.hash === '#alerts') renderRules(); return; }
           r = changeRule(edit.id, function (x) { x.side = st.side; x.ticker = m[st.side].ticker || x.ticker; x.name = last(m[st.side].name); x.op = st.op; x.price = st.price; x.created = nowS();
             // An alert that belonged to a tracked position (its target or stop) and is now on the other team, or whose
             // position is closed or gone, stops belonging to it. Left attached, closing the Denver position would delete
@@ -763,6 +810,7 @@
 
   // ---------- watchlist ----------
   function loadWatch() {
+    freshW(); // what is saved now, whichever tab saved it
     var evs = Object.keys(W); var box = $('waList');
     if (!evs.length) { box.replaceChildren(el('div', 'empty', 'Nothing saved yet. Tap the bookmark on any match in Discover and it stays here until you remove it.')); $('waStatus').textContent = 'Matches you saved with the bookmark.'; return; }
     quotes(evs).then(function (by) {
@@ -788,7 +836,7 @@
   // ---------- Discover: one list for tennis, NBA and NFL ----------
   // One matchup as a compact row: league and status, both sides, score, and the price to buy each side.
   function matchRow(m, o) {
-    var c = el('a', 'row'); c.href = '#m=' + encodeURIComponent(m.event);
+    var c = el('a', 'row'); c.href = o.href || '#m=' + encodeURIComponent(m.event);
     var top = el('div', 'top'); add(top, el('span', 'lg', o.lg), el('span', 'st' + (o.live ? ' live' : ''), o.st));
     var g = el('div', 'mgrid');
     ['a', 'b'].forEach(function (k, i) {
@@ -803,17 +851,25 @@
       if (old && i === 0) o.oldNote = ageR === null ? 'Prices here have no time on them, so they are not current prices.' : 'Prices are ' + agoMs(ageR) + ' old and could not be refreshed.';
       add(g, nm, o.cells ? o.cells[i] : el('span', 'sets'), px);
     });
-    add(c, top, g, o.ctx || null); if (o.oldNote) c.appendChild(el('div', 'ctx old', o.oldNote)); return c;
+    add(c, top, g, o.chg || null, o.ctx || null); if (o.oldNote) c.appendChild(el('div', 'ctx old', o.oldNote)); return c;
   }
+  // Where a card goes. A game the scoreboard knows opens on the game desk (the game first, its market one tap further);
+  // anything else opens its market page as before. Links to a market (#m=...) keep working and are never rewritten.
+  var deskHref = function (m) { return typeof Desk !== 'undefined' && Desk && m.espnId && (m.league === 'nba' || m.league === 'nfl') ? '#g=' + m.league + ':' + m.espnId : null; };
   function card(m) { // tennis
-    var live = m.state !== 'upcoming'; var sets = m.pm && m.pm.live ? m.pm.sets : null; var f = live ? feedFor(m, sets) : null;
+    var live = m.state !== 'upcoming'; var sets = m.pm && m.pm.live && !m.pm.ended ? m.pm.sets : null; var f = live && sets ? feedFor(m, sets) : null; // a scoreboard that says the match is over is not a score to put points against, even when it also says "live" (the scanner, the match page and the logger already read it that way)
     var cells = ['a', 'b'].map(function (k, i) { var x = setCells(sets, i, true); if (f && f.points) x.appendChild(el('b', 'pt', f.points[i])); return x; });
     var ctx = null; var gap = m.call && m.call.live && m.call.bet && m.fair;
     if (gap) { ctx = el('div', 'ctx'); add(ctx, el('b', '', 'Gap '), document.createTextNode(last(m[m.call.side].name) + ' at ' + cents(m.call.price) + ', usual level ' + cents(m.fair[m.call.side]) + ' after a set like this.')); }
     var st = live ? stateText(m) : stateText(m).replace(/^Starts /, '');
-    return wrapCard(matchRow(m, { lg: m.tournament || m.tourLabel || m.tour || 'Tennis', st: st, live: live && m.state !== 'closing', cells: cells, srv: f ? f.server : null, sub: !sets && m.set1 && m.set1.winner ? [m.set1.winner === 'a' ? 'won set 1' : '', m.set1.winner === 'b' ? 'won set 1' : ''] : null, ctx: ctx }), m);
+    var Dk = typeof Desk !== 'undefined' ? Desk : null; // (by name: the cards are also drawn on their own in the checks, without the desk)
+    if (Dk && live && m.state !== 'closing') { var fl = Dk.tennisFlags(m, f); if (fl.length) { ctx = ctx || el('div', 'ctx'); fl.forEach(function (x) { ctx.appendChild(x); }); } } // break point, tie-break, new set: only what the point score itself establishes
+    return wrapCard(matchRow(m, { chg: Dk ? Dk.cardChange(m, 'tennis') : null, lg: m.tournament || m.tourLabel || m.tour || 'Tennis', st: st, live: live && m.state !== 'closing' && !m.paused, cells: cells, srv: f ? f.server : null, sub: !sets && m.set1 && m.set1.winner ? [m.set1.winner === 'a' ? 'won set 1' : '', m.set1.winner === 'b' ? 'won set 1' : ''] : null, ctx: ctx }), m);
   }
+  // A game that is off its normal course says so, in place of a clock or a start time.
+  var HALT_WORD = { postponed: 'Postponed', canceled: 'Cancelled', suspended: 'Suspended', delayed: 'Delayed', forfeit: 'Forfeit', unsure: 'Status not given' }; /* unsure: the scoreboard gives no status, or says in play and completed at once */
   function gState(m) {
+    if (m.halt && HALT_WORD[m.halt]) return HALT_WORD[m.halt] + (m.halt === 'suspended' || m.halt === 'delayed' ? (m.text && !new RegExp(m.halt, 'i').test(m.text) ? ' · ' + m.text : '') : '');
     if (m.league === 'ufc' && m.state === 'upcoming') return m.nearCertain ? 'Priced as decided, not confirmed' : m.when || 'Upcoming'; // a 97c bid is a price: the bout is over when Kalshi or the scoreboard says so
     if (m.state === 'live') return m.text || 'In play';
     if (m.state === 'closing') return 'Final · settling';
@@ -824,12 +880,19 @@
     var cells = ['a', 'b'].map(function (k) { var x = el('span', 'sets'); var p = m[k], o = m[k === 'a' ? 'b' : 'a']; if (on && has(p.score)) x.appendChild(el('b', 'sc ' + (m.state === 'closing' ? (p.score > o.score ? 'w' : '') : 'cur'), String(p.score))); return x; });
     var ctx = el('div', 'ctx'); var gap = m.gap && m.gap.edge >= 0.03 && m.state === 'upcoming';
     if (gap) add(ctx, el('b', '', 'Gap '), document.createTextNode(m[m.gap.side].name + ' at ' + cents(m.gap.ask) + ', ' + m.book.name + ' fair ' + cents(m.gap.fair) + '. '));
-    else if (on && m.sit && m.sit.text) ctx.appendChild(document.createTextNode(m.sit.text + ' '));
+    else if (on && !m.halt && m.sit && m.sit.text) ctx.appendChild(document.createTextNode(m.sit.text + ' ')); // (a down and distance is for a game being played)
     else if (m.blurb) ctx.appendChild(document.createTextNode(m.blurb + ' '));
     else if (!on && m.book && has(m.book.a)) ctx.appendChild(document.createTextNode(m.book.name + ' fair ' + cents(m.book.a) + ' / ' + cents(m.book.b) + (m.book.text ? ' · ' + m.book.text : '') + ' '));
     var inj = []; ['a', 'b'].forEach(function (k) { ((m.inj && m.inj[k]) || []).forEach(function (i) { inj.push(last(i.name) + ' ' + i.tag.toLowerCase()); }); });
     if (inj.length) ctx.appendChild(el('span', 'inj', inj.slice(0, 3).join(', ')));
-    return wrapCard(matchRow(m, { lg: (m.league === 'nba' ? 'NBA' : m.league === 'ufc' ? 'UFC' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: gState(m), live: m.state === 'live', cells: cells, sub: [m.a.record || '', [m.b.record, m.league === 'ufc' ? null : 'home'].filter(Boolean).join(' · ')], ctx: ctx.childNodes.length ? ctx : null }), m);
+    var Dk = typeof Desk !== 'undefined' ? Desk : null; var hrefOf = typeof deskHref === 'function' ? deskHref : function () { return null; };
+    var sport = m.league; var chg = Dk ? Dk.cardChange(m, sport) : null;
+    if (Dk && m.state === 'live') { var sitEl = Dk.situation(m, sport); if (sitEl) { ctx.replaceChildren(sitEl); if (inj.length) { ctx.appendChild(document.createTextNode(' ')); ctx.appendChild(el('span', 'inj', inj.slice(0, 2).join(', '))); } } var tr = Dk.trend(m, sport); if (tr) { ctx.appendChild(document.createTextNode(' ')); ctx.appendChild(tr); } }
+    if (!m.event) { // on the scoreboard, with no Kalshi market: a game all the same. No price, no alert, nothing to save.
+      ctx.appendChild(el('span', 'nomkt', (ctx.childNodes.length ? ' · ' : '') + 'Not listed on Kalshi'));
+      var plain = el('div', 'cw'); plain.appendChild(matchRow(m, { href: hrefOf(m) || '#', chg: chg, lg: (m.league === 'nba' ? 'NBA' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: m.state === 'final' && !m.halt ? 'Final' : gState(m), live: m.state === 'live' && !m.halt, cells: cells, sub: [m.a.record || '', [m.b.record, 'home'].filter(Boolean).join(' · ')], ctx: ctx })); return plain;
+    }
+    return wrapCard(matchRow(m, { href: hrefOf(m), chg: chg, lg: (m.league === 'nba' ? 'NBA' : m.league === 'ufc' ? 'UFC' : 'NFL') + (m.note ? ' · ' + m.note : ''), st: gState(m), live: m.state === 'live' && !m.halt, cells: cells, sub: [m.a.record || '', [m.b.record, m.league === 'ufc' ? null : 'home'].filter(Boolean).join(' · ')], ctx: ctx.childNodes.length ? ctx : null }), m); // (no "live" dot on a game that is stopped)
   }
   function gameGrid(m) { // the larger scoreboard on a game's own page
     var g = el('div', 'players'); var on = m.state !== 'upcoming';
@@ -870,6 +933,11 @@
       if (want(k) && D.src[k]) (D.src[k].games || []).forEach(function (m) {
         rows.push({ m: m, sport: k, live: m.state !== 'upcoming', gap: m.state === 'upcoming' && !!(m.gap && m.gap.edge >= 0.03), t: m.start || 0, text: (m.a.name + ' ' + m.b.name + ' ' + (m.a.full || '') + ' ' + (m.b.full || '') + ' ' + m.a.code + ' ' + m.b.code + ' ' + k).toLowerCase() });
       });
+      // games on the scoreboard that Kalshi does not list (today's and yesterday's): shown for the game, with no price
+      if (typeof Desk !== 'undefined' && Desk && want(k) && D.src[k]) (D.src[k].extra || []).forEach(function (m) { // (asked for by name: these two functions are also run on their own in the checks, without the desk)
+        if (m.state === 'final' && !(D.when === '' && m.start && Date.now() / 1000 - m.start < 30 * 3600)) return;
+        rows.push({ m: m, sport: k, live: m.state === 'live', done: m.state === 'final', gap: false, t: m.start || 0, text: (m.a.name + ' ' + m.b.name + ' ' + (m.a.full || '') + ' ' + (m.b.full || '') + ' ' + m.a.code + ' ' + m.b.code + ' ' + k).toLowerCase() });
+      });
     });
     if (D.q) rows = rows.filter(function (r) { return r.text.indexOf(D.q) >= 0; });
     return rows;
@@ -893,13 +961,30 @@
     };
     var gaps = rows.filter(function (r) { return r.gap; }); var gapsShown = D.when ? gaps.filter(function (r) { return D.when === 'live' ? r.live : !r.live; }) : gaps; // Live and Upcoming filter this list like the others
     $('secGaps').hidden = !gapsShown.length; put('bets', gapsShown, '', 'To win');
-    var live = rows.filter(function (r) { return r.live && !r.gap; }).sort(function (x, y) { return SPORTS.map(function (s) { return s[0]; }).indexOf(x.sport) - SPORTS.map(function (s) { return s[0]; }).indexOf(y.sport) || x.t - y.t; });
-    var up = rows.filter(function (r) { return !r.live && !r.gap; }).sort(function (x, y) { return (x.t || 9e12) - (y.t || 9e12); });
+    // Games in play: every one of them, whether or not it also has a price gap (a gap used to move a game out of this
+    // list). With the desk loaded they are ordered by what matters: saved games first, then games with a confirmed
+    // change (a new leader, a turnover, a team inside the 20, a status change), then the rest, each group by start
+    // time. While someone is touching the list nothing already on it moves.
+    if (typeof freshW === 'function') freshW(); // saved games first means saved in any tab
+    var Dk = typeof Desk !== 'undefined' ? Desk : null; var Gm = typeof Game !== 'undefined' ? Game : null; var hrefOf = typeof deskHref === 'function' ? deskHref : function () { return null; }; var saved = typeof W !== 'undefined' && W ? W : {};
+    var live = rows.filter(function (r) { return r.live && (Dk || !r.gap); });
+    if (Dk && Gm) {
+      var byKey = {}; var meta = live.map(function (r) { var k = Dk.keyOfRow(r.m, r.sport); byKey[k] = r; return { key: k, live: true, pinned: !!(r.m.event && saved[r.m.event]), change: Dk.confirmedChange(r.m, r.sport), start: r.t }; });
+      D.order = Gm.boardOrder(meta, D.order || [], Date.now() - (D.touch || 0) < 4000); live = D.order.map(function (k) { return byKey[k]; }).filter(Boolean);
+    } else live.sort(function (x, y) { return SPORTS.map(function (s) { return s[0]; }).indexOf(x.sport) - SPORTS.map(function (s) { return s[0]; }).indexOf(y.sport) || x.t - y.t; });
+    var up = rows.filter(function (r) { return !r.live && !r.gap && !r.done; }).sort(function (x, y) { return (x.t || 9e12) - (y.t || 9e12); });
+    var done = rows.filter(function (r) { return r.done; }).sort(function (x, y) { return (y.t || 0) - (x.t || 0); }).slice(0, 16); // today's and yesterday's finished games whose market has gone: kept to look back at
+    if (Dk) { var sb = $('dSince'); if (sb) { var bn = Dk.banner(rows.map(function (r) { return { m: r.m, sport: r.sport, href: hrefOf(r.m) || (r.m.event ? '#m=' + encodeURIComponent(r.m.event) : '#') }; }), renderDiscover); sb.replaceChildren(); if (bn) sb.appendChild(bn); sb.hidden = !bn; } }
     // nothing at all for this choice: one message, not one per section
-    var shown = (D.when === 'up' ? [] : live).length + (D.when === 'live' ? [] : up).length + (D.when ? gaps.filter(function (r) { return D.when === 'live' ? r.live : !r.live; }) : gaps).length;
+    var both = Dk && D.when !== 'up' ? gapsShown.filter(function (r) { return r.live; }).length : 0; // a game in play with a price gap is in both lists and is one matchup
+    var shown = (D.when === 'up' ? [] : live).length + (D.when === 'live' ? [] : up).length + (D.when ? 0 : done.length) + gapsShown.length - both;
     var dn = $('dNone'); dn.hidden = shown > 0; if (!shown) dn.textContent = none(D.when === 'live' ? 'live' : D.when === 'up' ? 'upcoming' : 'listed');
     $('secLive').hidden = D.when === 'up' || !shown; $('secUp').hidden = D.when === 'live' || !shown;
     put('live', live, none('live'), 'To win'); put('upcoming', up.slice(0, 80), none('upcoming'), 'To win');
+    if ($('secDone')) { $('secDone').hidden = !!D.when || !done.length; put('done', done, '', 'Final'); }
+    // What is on the screen now, while the page is in front of someone, is what "since you looked" is measured from
+    // next time. A tab refreshing in the background records nothing, and neither does a card below the fold.
+    if (Dk && !document.hidden && !$('discoverView').hidden) { var seenAny = false; [['live', live], ['upcoming', up.slice(0, 80)]].forEach(function (p) { var kids = $(p[0]).children || []; p[1].forEach(function (r, i) { var e = kids[i + 1]; var box = e && typeof e.getBoundingClientRect === 'function' ? e.getBoundingClientRect() : null; if (!e || (box && !(box.bottom > 0 && box.top < (window.innerHeight || 900)))) return; Dk.looked(r.m, r.sport); seenAny = true; }); }); if (seenAny) Dk.lookedDone(); }
     // injury watch, for the leagues on screen
     var w = []; ['nba', 'nfl'].forEach(function (k) { if ((D.sport === 'all' || D.sport === k) && D.src[k]) (D.src[k].watch || []).forEach(function (i) { w.push(Object.assign({ lg: k }, i)); }); });
     w.sort(function (x, y) { return (y.t || 0) - (x.t || 0); }); $('secInj').hidden = D.sport === 'tennis';
@@ -932,7 +1017,9 @@
       }).catch(function (e) { D.err[k] = e.message; if (onDiscover()) renderDiscover(); });
     });
   }
-  var onDiscover = function () { return location.hash === '' || location.hash === '#'; };
+  // On a wide screen a game opens beside the list (the list stays, and stays fresh); on a phone it takes the screen.
+  var wide = function () { try { return !!(window.matchMedia && window.matchMedia('(min-width: 1180px)').matches); } catch (e) { return false; } };
+  var onDiscover = function () { return location.hash === '' || location.hash === '#' || (/^#g=/.test(location.hash) && wide()); };
   var leagueOf = function (ev) { return /^KXNBA/.test(ev) ? 'nba' : /^KXNFL/.test(ev) ? 'nfl' : /^KXUFC/.test(ev) ? 'ufc' : null; };
 
   // ---------- NBA and NFL game page ----------
@@ -960,6 +1047,7 @@
     if (!d.hasScores) bits.push('No live score feed for this game');
     if (d.league === 'ufc' && d.note) bits.unshift(d.note);
     add(box, el('div', 'small', bits.join(' · ')), venueLinks(d, d.pm ? d.pm.slug : null));
+    if (typeof Desk !== 'undefined' && Desk && d.espnId && (d.league === 'nba' || d.league === 'nfl')) { var gl = el('a', 'ext', 'Game desk: field, plays, who is out ›'); gl.href = '#g=' + d.league + ':' + d.espnId; box.appendChild(gl); }
   }
   function gInj(d) {
     var box = $('gdInj'); box.replaceChildren(); var any = false;
@@ -1030,16 +1118,26 @@
       box.appendChild(el('div', 'sub', title)); var kv = el('div', 'kv');
       add(kv, el('span', 'k', ''), el('span', 'h', 'Kalshi bid / ask'), el('span', 'h', set.book + ' fair'));
       set.rows.forEach(function (r) {
-        add(kv, el('span', 'k', label(r.strike)), el('span', 'num', cents(r.bid) + ' / ' + cents(r.ask)), el('span', 'num', has(r.fair) ? cents(r.fair) : '–'));
-        if (r.gap) flagged.push(label(r.strike) + ': ' + (r.gap.side === 'yes' ? 'Yes' : 'No') + ' at ' + cents(r.gap.at) + ' is ' + c1(r.gap.edge) + ' under the sportsbook price after the fee.');
+        add(kv, el('span', 'k', label(r)), el('span', 'num', cents(r.bid) + ' / ' + cents(r.ask)), el('span', 'num', has(r.fair) ? cents(r.fair) : r.noFair === 'push' ? 'not the same bet' : '–'));
+        if (r.gap) flagged.push(label(r) + ': ' + (r.gap.side === 'yes' ? 'Yes' : 'No') + ' at ' + cents(r.gap.at) + ' is ' + c1(r.gap.edge) + ' under the sportsbook price after the fee.');
       });
       box.appendChild(kv);
     };
-    if (L.spread) table('Spread', L.spread, function (x) { return L.spread.team + ' by more than ' + x; });
-    if (L.total) table('Total points', L.total, function (x) { return 'Over ' + x; });
+    // How each contract reads its strike comes from Kalshi's own field (kind). At a half point there is only one
+    // reading. At a whole number "more than 3" and "3 or more" are different contracts, and when the list does not say
+    // which this one is, the label says that instead of picking one (every contract used to be labelled "by more than").
+    var wholeN = function (x) { return Math.abs(x - Math.round(x)) < 1e-9; }; var unsaid = false; var pushes = false;
+    var spreadLabel = function (r) { var x = r.strike; if (!wholeN(x) || r.kind === 'strict') return L.spread.team + ' by more than ' + x; if (r.kind === 'inclusive') return L.spread.team + ' by ' + x + ' or more'; unsaid = true; return L.spread.team + ', strike ' + x + '*'; };
+    var totalLabel = function (r) { var x = r.strike; if (!wholeN(x) || r.kind === 'strict') return 'Over ' + x; if (r.kind === 'inclusive') return x + ' or more'; unsaid = true; return 'Total, strike ' + x + '*'; };
+    [L.spread, L.total].forEach(function (set) { if (set) set.rows.forEach(function (r) { if (r.noFair === 'push') pushes = true; }); });
+    if (L.spread) table('Spread', L.spread, spreadLabel);
+    if (L.total) table('Total points', L.total, totalLabel);
     if (!L.spread && !L.total) { box.appendChild(el('div', 'small', d.book ? 'No Kalshi spread or total markets found for this game.' : 'No sportsbook line yet, so nothing to line the Kalshi spread and total markets up against.')); return; }
     if (flagged.length) { var v = el('div', 'verdict lean'); add(v, el('b', 't', 'Off the sportsbook line')); var ul = el('ul'); flagged.forEach(function (t) { ul.appendChild(el('li', '', t)); }); v.appendChild(ul); box.appendChild(v); }
     if (L.stale) box.appendChild(el('div', 'small', 'In play, the only sportsbook number available is the closing line, so no comparison or gap is shown.'));
+    if (pushes) box.appendChild(el('div', 'small', 'Not the same bet: on a whole-number line a sportsbook refunds both sides when the result lands exactly on it, and a yes or no contract pays one of them. The sportsbook price is not the chance of that contract, so no comparison or gap is shown for it.'));
+    if (unsaid) box.appendChild(el('div', 'small', '* Kalshi\'s list did not say whether landing exactly on this strike counts as Yes. Read the contract\'s rules before treating it as "more than" or "or more".'));
+    box.appendChild(el('div', 'small', 'A yes or no contract has no push. Whether overtime counts, and what a contract pays if the game is level, postponed or not completed, are in its own rules on Kalshi: nothing about them is assumed here.'));
     box.appendChild(el('div', 'small', 'The sportsbook price is only shown on the line it actually quotes. Spreads and totals trade less than the winner market, so they follow news more slowly. A gap of 3¢ or more after the fee is flagged.'));
   }
   function gStrength(d) {
@@ -1142,7 +1240,7 @@
     var top = el('div', 'top');
     var sc = d.score; var st = { event: d.event, a: d.a, b: d.b, state: d.state, since: d.since, inWindow: d.inWindow, set1: d.set1, pm: sc };
     add(top, el('span', 'tour', [d.tournament || d.tour, d.surface].filter(Boolean).join(' · ')), el('span', 'chip' + (d.inWindow ? ' window' : d.state !== 'upcoming' ? ' live' : ''), stateText(st)));
-    add(box, top, playersGrid(d, sc && (sc.live || sc.ended) ? sc.sets : null, !!(sc && sc.live)));
+    add(box, top, playersGrid(d, sc && (sc.live || sc.ended) ? sc.sets : null, !!(sc && sc.live && !sc.ended)));
     var selT = cs.tk ? Core.sideOf(d, cs.tk) : null; var favA = selT ? selT === 'a' : !has(d.pre) || d.pre >= 0.5; var fk = favA ? 'a' : 'b'; var fn = last(d[fk].name); // the player picked on the page, or the favourite until one is
     var km = has(d.midA) ? (favA ? d.midA : 1 - d.midA) : null; var pmP = d.polymarket && d.polymarket.price ? d.polymarket.price[favA ? 0 : 1] : null;
     var mf = d.model.live ? (favA ? d.model.live.a : 1 - d.model.live.a) : has(d.model.rating) && d.state === 'upcoming' ? (favA ? d.model.rating : 1 - d.model.rating) : null;
@@ -1460,7 +1558,10 @@
     act(rows, 'Their latest trades anywhere', function () { sheetProfile(b.w, w.name, menu, true); });
     act(rows, 'Open the event on Polymarket', null, 'https://polymarket.com/event/' + encodeURIComponent(b.slug));
     act(rows, 'Open their Polymarket profile', null, 'https://polymarket.com/profile/' + b.w);
-    act(rows, pins[b.cond] ? 'Unpin this market' : 'Pin this market', function () { if (pins[b.cond]) delete pins[b.cond]; else pins[b.cond] = 1; try { localStorage.setItem('ce-pins', JSON.stringify(pins)); } catch (e) {} renderWhales(); openSheet(b, d); });
+    act(rows, pins[b.cond] ? 'Unpin this market' : 'Pin this market', function () {
+      // (the pins as they are stored now, not as this tab remembers them: see freshW)
+      try { var now0 = JSON.parse(localStorage.getItem('ce-pins') || '{}'); if (now0 && typeof now0 === 'object' && !Array.isArray(now0)) pins = now0; } catch (e) { /* this tab's copy stands */ }
+      if (pins[b.cond]) delete pins[b.cond]; else pins[b.cond] = 1; try { localStorage.setItem('ce-pins', JSON.stringify(pins)); } catch (e) {} renderWhales(); openSheet(b, d); });
     act(rows, 'Copy wallet address', function (ev) { var t = ev.currentTarget.firstChild; var done = function () { t.textContent = 'Copied ' + b.w.slice(0, 8) + '…'; }; if (navigator.clipboard) navigator.clipboard.writeText(b.w).then(done, function () { t.textContent = b.w; }); else t.textContent = b.w; });
     box.appendChild(rows);
     var cl = el('button', 'go', 'Close'); cl.type = 'button'; cl.addEventListener('click', closeSheet); box.appendChild(cl);
@@ -1616,9 +1717,11 @@
     cur.timers.push(setInterval(function () { if (!document.hidden) loadWhales(); }, WHALE_MS));
   }
   function show(view) {
-    ['discoverView', 'detailView', 'whalesView', 'moneyView', 'watchView', 'positionsView', 'alertsView'].forEach(function (id) { $(id).hidden = id !== view; });
+    var beside = view === 'gameView' && typeof wide === 'function' && wide(); // the list of games stays next to the game that is open
+    ['discoverView', 'detailView', 'whalesView', 'moneyView', 'watchView', 'positionsView', 'alertsView', 'gameView'].forEach(function (id) { var e = $(id); if (e) e.hidden = id !== view && !(beside && id === 'discoverView'); });
+    document.body.classList.toggle('split', beside); if (view !== 'gameView' && typeof Desk !== 'undefined' && Desk) Desk.close();
     document.body.classList.toggle('on-detail', view === 'detailView'); // phones swap the tab bar for the action bar on a matchup
-    var tab = { discoverView: 'tabD', whalesView: 'tabWh', moneyView: 'tabMo', watchView: 'tabWa', positionsView: 'tabP', alertsView: 'tabA' }[view];
+    var tab = { discoverView: 'tabD', gameView: 'tabD', whalesView: 'tabWh', moneyView: 'tabMo', watchView: 'tabWa', positionsView: 'tabP', alertsView: 'tabA' }[view];
     ['tabD', 'tabWa', 'tabP', 'tabA', 'tabWh', 'tabMo'].forEach(function (id) { if (id === tab) $(id).setAttribute('aria-current', 'page'); else $(id).removeAttribute('aria-current'); });
   }
   var place = {}; var lastList = ''; var prevHash;
@@ -1627,13 +1730,21 @@
     wb.timers.forEach(clearInterval); wb.timers = [];
     var h = location.hash === '#' ? '' : location.hash;
     if (h === '#journal') { location.replace('#positions'); return; }
-    if (prevHash !== undefined && !/^#m=/.test(prevHash)) place[prevHash] = window.scrollY;
+    if (prevHash !== undefined && !/^#[mg]=/.test(prevHash)) place[prevHash] = window.scrollY;
     prevHash = h;
-    var m = /^#m=(.+)$/.exec(location.hash);
-    if (!m) lastList = h;
+    var m = /^#m=(.+)$/.exec(location.hash); var gm = /^#g=(.+)$/.exec(location.hash);
+    if (!m && !gm) lastList = h;
     if ($('sheet').hidden === false) closeSheet(); // a sheet belongs to the page it was opened on
     if (m) { var ev = decodeURIComponent(m[1]); var league = leagueOf(ev); if (league) openGame(league, ev); else openDetail(ev); return; }
     leave(); cur = { event: null, srv: null, d: null, timers: [], aiText: null };
+    if (gm && Desk) { // the game desk: #g=<league>:<scoreboard id>
+      show('gameView'); if (!document.body.classList.contains('split')) window.scrollTo(0, 0);
+      Desk.open(decodeURIComponent(gm[1]), { get: get,
+        alertsFor: function (tk) { return R.filter(function (r) { return r.ticker === tk; }).map(function (r) { return { text: (r.fired ? 'reached ' : 'set at ') + pe(r.price) + (r.fired && r.hit ? ', bid ' + pe(r.hit) + ' when it was reached' : '') }; }); },
+        wallets: function () { return al.data || null; }, // the wallet scan this page already asks for every minute: the desk makes no request of its own for it
+        carry: function (tk, ev) { cs.want = tk ? { tk: tk, ev: ev } : null; } }); // the team picked on the desk is the team picked on its market page
+      if (document.body.classList.contains('split')) { drawFilters(); renderDiscover(); loadDiscover(); }
+      badge(); return; }
     var sp = h === '#nba' ? 'nba' : h === '#nfl' ? 'nfl' : h === '#tennis' ? 'tennis' : null; // old links to one sport
     if (sp) { D.sport = sp; try { localStorage.setItem('ce-sport2', sp); } catch (e) {} location.replace('#'); return; }
     if (h === '#whales') { show('whalesView'); openWhales(); badge(); backTo(h); return; }
@@ -1773,10 +1884,12 @@
   }
   function calc(d) {
     var box = $('dCalc');
+    if (cs.want && cs.want.ev === d.event) box.dataset.ev = ''; // arriving from the game desk with a team picked there: start the calculator on it
     if (box.dataset.ev !== d.event || !$('calcSide')) { // also rebuild when the box was cleared by reopening the same match
       box.dataset.ev = d.event; box.replaceChildren();
       if (has(d.pre) && d.pre < 0.5) cs.side = 'b'; else cs.side = 'a';
       if (d.read && d.read.side) cs.side = d.read.side;
+      if (cs.want && cs.want.ev === d.event) { var wk = Core.sideOf(d, cs.want.tk); if (wk) cs.side = wk; } cs.want = null; // arriving from the game desk: the team picked there, found by its own market
       cs.tk = d[cs.side].ticker || null;
       var sides = el('div', 'seg'); sides.id = 'calcSide'; var modes = el('div', 'seg'); modes.id = 'calcMode';
       var f1 = el('label', 'field', 'Budget in dollars, fees included'); var inp = el('input'); inp.type = 'number'; inp.inputMode = 'decimal'; inp.min = '1'; inp.step = '1'; inp.value = String(cs.stake); f1.appendChild(inp);
@@ -1853,7 +1966,7 @@
       var was = function (op, price) { var all = typeof posAll === 'function' ? posAll(x) : []; var f = all.filter(function (q) { return q.fired && q.op === op && Math.abs(q.price - price) < 1e-9; })[0];
         return !f ? 'No alert' : f.expired ? 'Alert expired' : f.gone ? 'Alert ended, market closed' : 'Alert reached'; };
       var line = function (label, price, op) { var at = x.qty * price - feeAt(v, price, x.qty, x.fm) - x.cost; var hit = freshBid && (op === 'bid>=' ? bid >= price - 1e-9 : bid <= price + 1e-9); var r = ruleFor(op);
-        add(kv, el('span', 'k', label + ' ' + exact(price) + (hit ? ', reached' : has(bid) ? ', ' + Math.abs(Math.round((price - bid) * 100)) + '¢ away' : '')), el('span', 'num ' + (at >= 0 ? 'up' : 'down'), (at >= 0 ? '+' : '') + money(at)), el('span', 'small', v !== 'kalshi' ? 'No alert' : r ? (Math.abs(r.price - price) > 1e-9 ? 'Alert still at ' + exact(r.price) : r.paused ? 'Alert paused' : r.sync === 'failed' || r.sync === 'conflict' ? 'Alert not confirmed' : r.sync === 'pending' ? 'Alert saving' : r.remote ? 'Alert on' : 'Alert on, app open only') : was(op, price))); }; // "Alert on" only once the logger has confirmed it; without that it is watched while the app is open, and the label says so
+        add(kv, el('span', 'k', label + ' ' + exact(price) + (hit ? ', reached' : has(bid) ? ', ' + Math.abs(Math.round((price - bid) * 100)) + '¢ away' : '')), el('span', 'num ' + (at >= 0 ? 'up' : 'down'), (at >= 0 ? '+' : '') + money(at)), el('span', 'small', v !== 'kalshi' ? 'No alert' : r ? (Math.abs(r.price - price) > 1e-9 ? 'Alert still at ' + exact(r.price) : r.paused ? (r.sync === 'failed' || r.sync === 'pending' || r.sync === 'conflict' ? 'Pause pending' : 'Alert paused') : r.sync === 'failed' || r.sync === 'conflict' ? 'Alert not confirmed' : r.sync === 'pending' ? 'Alert saving' : r.remote ? 'Alert on' : 'Alert on, app open only') : was(op, price))); }; // "Alert on" only once the logger has confirmed it; without that it is watched while the app is open, and the label says so
       if (has(tgt)) line('Target', tgt, 'bid>='); if (has(stp)) line('Stop', stp, 'bid<=');
       c.appendChild(kv);
     }
@@ -1910,7 +2023,11 @@
     var del = btn('Delete', function () {
       if (!del.armed) { del.armed = true; del.textContent = 'Tap again to delete'; if (typeof holdRedraw === 'function') holdRedraw(4000); setTimeout(function () { del.armed = false; del.textContent = 'Delete'; }, 4000); return; }
       // delete from the journal as it is stored now, by id, not from this tab's copy of it
-      var gone = journalDo(function (list) { for (var i = list.length - 1; i >= 0; i--) if (list[i].id === x.id) list.splice(i, 1); });
+      // ...and only while it is still the open position this card shows. Closed in another tab since (sold, won, lost),
+      // it is a result on record now: this button is not the one that removes results, and it used to remove it, where
+      // the other buttons on this card (sell, won, lost, edit) all refuse. The closed list's own Delete does the reverse.
+      var gone = journalDo(function (list) { for (var k = 0; k < list.length; k++) if (list[k].id === x.id && list[k].status !== 'open') return 'closed'; for (var i = list.length - 1; i >= 0; i--) if (list[i].id === x.id) list.splice(i, 1); });
+      if (!gone.ok && gone.why === 'closed') { del.armed = false; renderJournal(true, true); say('Already closed', 'This position was closed in another tab, so it was not deleted. It is with your closed positions now, and can be deleted there.'); return; }
       if (!gone.ok) { renderJournal(true, true); if (gone.why === 'unreadable') say('Positions could not be read', 'The positions saved on this device could not be read, so nothing was changed.'); else say('Not saved', STORE_FAIL); return; }
       var had = (typeof freshR === 'function' ? (freshR(), ownAll(x)) : rules).length; var left = dropOwn(x); renderJournal(true, true);
       // Said only when it is true, and at this moment what is true is that the removal has been ASKED for: the logger
@@ -1943,11 +2060,12 @@
       // it while this sheet was open (its levels and two new alerts were being saved onto a position already sold), or
       // changed a level. A level changed here AND changed there to something else is a conflict: nothing is saved, the
       // sheet shows what is stored, and the person decides.
-      var mine = { target: !same(st.target, base.target), stop: !same(st.stop, base.stop) }; var cur = null; var clash = null; var y = null; var lv = null;
+      var mine = { target: !same(st.target, base.target), stop: !same(st.stop, base.stop) }; var cur = null; var clash = null; var clashes = []; var y = null; var lv = null;
       var res = updateJ(function (list) {
-        y = rowJ(list, x.id); if (!y || y.status !== 'open') return 'closed';
+        clashes = []; y = rowJ(list, x.id); if (!y || y.status !== 'open') return 'closed';
         cur = { target: has(y.target) ? y.target : null, stop: has(y.stop) ? y.stop : null };
-        ['target', 'stop'].forEach(function (f) { if (mine[f] && !same(cur[f], base[f]) && !same(cur[f], st[f])) clash = clash || f; });
+        ['target', 'stop'].forEach(function (f) { if (mine[f] && !same(cur[f], base[f]) && !same(cur[f], st[f])) clashes.push(f); });
+        clash = clashes[0] || null;
         if (clash) return 'clash';
         lv = { target: mine.target ? st.target : cur.target, stop: mine.stop ? st.stop : cur.stop };
         if (has(lv.target) && lv.target <= y.price) return 'target'; if (has(lv.stop) && lv.stop >= y.price) return 'stop';
@@ -1956,9 +2074,15 @@
         if (res.why === 'closed') { closeSheet(); say('That position is closed', 'It was closed or removed in another tab, so its target and stop were not changed.'); renderJournal(true, true); return; }
         if (res.why === 'target') { say('Check the target', 'The target has to be above the entry price.'); return; }
         if (res.why === 'stop') { say('Check the stop', 'The stop has to be below the entry price.'); return; }
-        if (res.why === 'clash') { // the sheet now starts from what is stored; what was typed in the other box is kept
-          var typed = st[clash]; ['target', 'stop'].forEach(function (f) { if (f === clash || !mine[f]) { st[f] = cur[f]; inp[f].value = show(cur[f]); } }); base = { target: cur.target, stop: cur.stop };
-          say('The ' + clash + ' was changed in another tab', 'It is ' + (has(cur[clash]) ? pe(cur[clash]) : 'not set') + ' there now, and you ' + (has(typed) ? 'entered ' + pe(typed) : 'cleared it') + '. Nothing was saved. The sheet shows what is stored: change it again if you still want to, and tap Save.'); renderJournal(true); return; }
+        if (res.why === 'clash') { // the sheet now starts from what is stored; what was typed in a box that did not clash is kept
+          // EVERY level changed both here and there is named and put back to what is stored. Only the first used to be:
+          // with the target and the stop both changed in the other tab, the sheet said the target had changed, kept the
+          // stop typed here while saying it "shows what is stored", and the next Save wrote that stop over the other
+          // tab's without a word.
+          var told = clashes.map(function (f) { return 'the ' + f + ' is ' + (has(cur[f]) ? pe(cur[f]) : 'not set') + ' there now, and you ' + (has(st[f]) ? 'entered ' + pe(st[f]) : 'cleared it'); });
+          ['target', 'stop'].forEach(function (f) { if (clashes.indexOf(f) >= 0 || !mine[f]) { st[f] = cur[f]; inp[f].value = show(cur[f]); } }); base = { target: cur.target, stop: cur.stop };
+          if (clashes.length > 1) say('The target and the stop were changed in another tab', told.join('; ').replace(/^t/, 'T') + '. Nothing was saved. The sheet shows what is stored: change it again if you still want to, and tap Save.');
+          else say('The ' + clash + ' was changed in another tab', 'It is ' + told[0].split(' is ').slice(1).join(' is ') + '. Nothing was saved. The sheet shows what is stored: change it again if you still want to, and tap Save.'); renderJournal(true); return; }
         sayJ(res); return; }
       x = y; st.target = lv.target; st.stop = lv.stop; freshR(); var own = posRules(x);
       var lost = []; var kept = []; // levels whose alert this device did not keep; and, of those, the ones that still have an alert at the OLD price
@@ -2023,6 +2147,12 @@
       var ok = true;
       [['bid>=', x.target], ['bid<=', x.stop]].forEach(function (o) {
         var mine2 = R.filter(function (r) { return r.pos === x.id && r.op === o[0] && !r.retire; }); var armed = mine2.filter(function (r) { return !r.fired; })[0];
+        // An alert of this position's that was reached on this screen at a level the position no longer has (the
+        // target was raised, the device could not keep the alert's change, and the page then saw the old level) is
+        // switched off: the logger may never have seen that price and still be watching it. The save sheet does the
+        // same; this is the path taken when the sheet's own change to the alert was not stored. 80c stayed armed
+        // beside the new 90c, and was pushed.
+        mine2.filter(function (r) { return r.fired && (!has(o[1]) || Math.abs(r.price - o[1]) > 1e-9); }).forEach(function (r) { if (dropRule(r.id) === false) ok = false; });
         if (!has(o[1])) { if (armed && dropRule(armed.id) === false) ok = false; return; }
         if (armed) { if (Math.abs(armed.price - o[1]) > 1e-9 && !changeRule(armed.id, function (y) { y.price = o[1]; y.created = nowS(); })) ok = false; return; }
         if (mine2.some(function (r) { return r.fired && Math.abs(r.price - o[1]) < 1e-9; })) return; // already reached at this level: nothing is owed
@@ -2060,11 +2190,15 @@
       var jgo = el('button', 'go', 'Set it aside and start a new list'); jgo.type = 'button';
       jgo.addEventListener('click', function () {
         var raw = null; try { raw = localStorage.getItem('ce-journal'); } catch (e) { raw = null; }
+        // ...as it is stored NOW. This notice may be an old one: the list may have been set aside in another tab since,
+        // and positions saved to the new one. Tapping the button here then used to write an empty list over those
+        // positions, file the good list as "damaged" over the text that really was, and cut every alert loose.
+        var now1 = readJ(); if (now1.ok) { freshJ(); renderJournal(); say('Already repaired', 'The list was repaired in another tab. Nothing was changed here.'); return; }
         // Their alerts first: each becomes an alert of its own (no position), so starting a new list does not read as
         // "their positions are gone" and switch them off. If the device will not keep that, nothing is started.
         freshR(); var held = R.filter(function (r) { return r.pos !== null && r.pos !== undefined; }); var posWas = held.map(function (r) { return r.pos; }); held.forEach(function (r) { r.pos = null; });
         if (held.length && saveR() === false) { held.forEach(function (r, i) { r.pos = posWas[i]; }); say('Not saved', STORE_FAIL); return; }
-        try { if (typeof raw === 'string') localStorage.setItem('ce-journal-damaged', raw); localStorage.setItem('ce-journal', '[]'); } catch (e) { held.forEach(function (r, i) { r.pos = posWas[i]; }); saveR(); say('Not saved', STORE_FAIL); return; }
+        try { if (typeof raw === 'string') { var before = localStorage.getItem('ce-journal-damaged'); if (typeof before === 'string' && before !== raw) localStorage.setItem('ce-journal-damaged-1', before); localStorage.setItem('ce-journal-damaged', raw); } localStorage.setItem('ce-journal', '[]'); } /* an earlier damaged list is kept too, not written over */ catch (e) { held.forEach(function (r, i) { r.pos = posWas[i]; }); saveR(); say('Not saved', STORE_FAIL); return; }
         freshJ(); renderJournal(true, true); say('A new list was started', 'The damaged one is kept on this device under "ce-journal-damaged". Alerts that belonged to its positions are now on their own: check them in Alerts.'); });
       jt.appendChild(jgo); add(jb, icon('alert'), jt); po.appendChild(jb);
     }
@@ -2116,7 +2250,12 @@
   var OFF_OWED = 'Notifications are off on this phone, but the alert server has not confirmed it, so it still has this phone\'s old sign-up and alerts on record. Tap Turn off to try again; it is also tried each time the app or this tab opens.';
   var offMem = null;
   var offPending = function () { var v = null; try { v = JSON.parse(localStorage.getItem('ce-signoff') || 'null'); } catch (e) { v = null; } return v && typeof v.endpoint === 'string' && v.endpoint ? v : offMem; };
-  var offKeep = function (ep) { offMem = { endpoint: ep, t: Math.floor(Date.now() / 1000) }; try { localStorage.setItem('ce-signoff', JSON.stringify(offMem)); } catch (e) {} };
+  // Which sign-up of an address this phone holds, as the logger named it (gen). A sign-off says which one it means,
+  // so one that is held up on the way cannot remove a sign-up made after it on the same address.
+  var genMem = null;
+  var genOf = function (ep) { var v = genMem; if (!v) { try { v = JSON.parse(localStorage.getItem('ce-subgen') || 'null'); } catch (e) { v = null; } } return v && v.endpoint === ep && typeof v.gen === 'string' && v.gen ? v.gen : undefined; };
+  var genKeep = function (ep, gen) { if (typeof gen !== 'string' || !gen || !ep) return; if (genMem && genMem.endpoint === ep && genMem.gen === gen) return; genMem = { endpoint: ep, gen: gen }; try { localStorage.setItem('ce-subgen', JSON.stringify(genMem)); } catch (e) {} };
+  var offKeep = function (ep) { offMem = { endpoint: ep, t: Math.floor(Date.now() / 1000) }; var g0 = genOf(ep); if (g0) offMem.gen = g0; try { localStorage.setItem('ce-signoff', JSON.stringify(offMem)); } catch (e) {} };
   var offDone = function () { offMem = null; try { localStorage.setItem('ce-signoff', ''); } catch (e) {} };
   // Send the sign-off that is owed, if one is. Never for the address this phone is using NOW: if the phone has since
   // been signed up again and the browser gave it the same address, an old sign-off would remove the new sign-up.
@@ -2125,18 +2264,33 @@
     var p = offPending(); if (!p) return Promise.resolve(false);
     var go = function (cur) {
       if (cur && cur.endpoint === p.endpoint) { offDone(); return false; }
-      return lg('/unsubscribe', { endpoint: p.endpoint }).then(function () { offDone(); return true; }); };
+      return lg('/unsubscribe', { endpoint: p.endpoint, gen: typeof p.gen === 'string' ? p.gen : undefined }).then(function () { offDone(); return true; }); };
     var got = !('serviceWorker' in navigator) ? Promise.resolve(null) : navigator.serviceWorker.getRegistration().then(function (reg) { return reg ? reg.pushManager.getSubscription() : null; });
     var run = got.then(go);
     if (loud) return run;
     return run.then(function (sent) { if (sent) { if (pu.msg && pu.msg.indexOf(OFF_OWED) === 0) pu.msg = 'Alerts are off for this phone.'; if (location.hash === '#alerts') renderPush(); } return sent; }, function () { return false; });
   }
   var pu = { url: LOGGER_DEFAULT, msg: '', status: null, research: false }; try { localStorage.removeItem('ce-logger'); } catch (e) {}
+  // The push address the logger last confirmed for this phone (ce-sub). A browser can replace a phone's address on its
+  // own. The logger then still has the old one, with this phone's alerts armed under it, and knows nothing of the new
+  // one. So when the address the browser gives is not the one remembered, the old one is signed off (through the same
+  // route as Turn off, so it is retried until confirmed) and the page says what happened. The new address is NOT
+  // signed up on its own: that stays a tap on "Turn on alerts on this phone".
+  var subKnown = function (set) { try { if (set === true) { withSub(function (s) { if (s && s.endpoint) { try { localStorage.setItem('ce-sub', s.endpoint); } catch (e) {} } }); return null; } if (set === false) { localStorage.removeItem('ce-sub'); return null; } return localStorage.getItem('ce-sub'); } catch (e) { return null; } };
+  var SUB_MOVED = 'The browser gave this phone a new push address. The old one has been signed off, so nothing is sent to an address that is no longer this phone. Tap "Turn on alerts on this phone" to get alerts at the new one.';
+  var subMoved = function (sub) { var known = subKnown(); if (!sub || !sub.endpoint || !known || known === sub.endpoint) return false; offKeep(known); subKnown(false); pu.msg = SUB_MOVED; pu.dead = true; freshR(); R.forEach(function (r) { r.remote = false; if (r.sync && !r.retire) r.sync = null; }); saveR(); finishOff(false); return true; };
   var canPush = 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
   var isHome = window.navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
   if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js').catch(function () {}); }
   var keyBytes = function (b) { var p = '='.repeat((4 - b.length % 4) % 4); var raw = atob((b + p).replace(/-/g, '+').replace(/_/g, '/')); var out = new Uint8Array(raw.length); for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i); return out; };
-  var lg = function (path, body) { return fetch(pu.url.replace(/\/+$/, '') + path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }).then(function (r) { return r.json().then(function (d) { if (d && d.error) { var e = new Error(d.error); e.status = r.status; throw e; } if (r.ok === false) { var e2 = new Error('The alert server answered ' + r.status); e2.status = r.status; throw e2; } return d; }); }); };
+  // A change (an alert saved, paused or deleted, a phone signed up or off, a choice kept) is confirmed only by the
+  // logger's own "ok". It says so on every change it makes. An answer that came back 200 with nothing in it, or with
+  // something that is not the logger's ({} from a proxy, a bare word), used to count: Pause then read "Paused" while
+  // the logger still had the alert switched on, and the phone was pushed for it.
+  var LG_CHANGES = { '/rules': 1, '/rules/delete': 1, '/subscribe': 1, '/unsubscribe': 1, '/prefs': 1 };
+  var lg = function (path, body) { return fetch(pu.url.replace(/\/+$/, '') + path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }).then(function (r) { return r.json().then(function (d) { if (d && d.error) { var e = new Error(d.error); e.status = r.status; throw e; } if (r.ok === false) { var e2 = new Error('The alert server answered ' + r.status); e2.status = r.status; throw e2; }
+    if (body && LG_CHANGES[path] === 1 && !(d && typeof d === 'object' && d.ok === true)) { var e3 = new Error('The alert server did not confirm the change.'); e3.status = r.status; e3.unconfirmed = true; throw e3; }
+    return d; }); }); };
   function renderPush() {
     var box = $('pBox'); box.replaceChildren();
     if (!isHome) box.appendChild(el('div', 'verdict watch', 'On an iPhone this only works from the Home Screen copy of the app. In Safari tap Share, then Add to Home Screen, then open Court Edge from the new icon and come back to this box.'));
@@ -2151,8 +2305,8 @@
         .then(function (x) { var fresh = function () { return x[0].pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(x[1].key) }); };
           if (!pu.dead) return fresh(); // an address the logger no longer accepts is given up first, so the browser issues a new one
           return x[0].pushManager.getSubscription().then(function (old) { return old ? old.unsubscribe() : null; }).then(fresh, fresh); })
-        .then(function (sub) { var owed0 = offPending(); if (owed0 && owed0.endpoint === sub.endpoint) offDone(); return lg('/subscribe', { endpoint: sub.endpoint }); })
-        .then(function (d) { pu.research = !!(d && d.research); pu.msg = 'Alerts are on for this phone. Send a test to check.'; pu.dead = false; freshR(); R.forEach(function (r) { r.remote = false; }); saveR(); pullRules(); loadLogger(); }) // a new sign-up starts with no alerts on the logger: send this phone's
+        .then(function (sub) { var owed0 = offPending(); if (owed0 && owed0.endpoint === sub.endpoint) offDone(); return lg('/subscribe', { endpoint: sub.endpoint }).then(function (d0) { genKeep(sub.endpoint, d0 && d0.gen); return d0; }); })
+        .then(function (d) { subKnown(true); pu.research = !!(d && d.research); pu.msg = 'Alerts are on for this phone. Send a test to check.'; pu.dead = false; freshR(); R.forEach(function (r) { r.remote = false; }); saveR(); pullRules(); loadLogger(); }) // a new sign-up starts with no alerts on the logger: send this phone's
         .catch(function (e) { pu.msg = 'Could not turn alerts on: ' + e.message; renderPush(); });
     });
     btn('Send a test alert', function () {
@@ -2172,7 +2326,7 @@
     btn('Turn off', function () { if (!canPush) return; navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (sub) {
       if (!sub) return finishOff(true);
       var ep = sub.endpoint; offKeep(ep);
-      return sub.unsubscribe().then(function (ok) { if (ok === false) throw new Error('not given up'); }).then(function () {
+      return sub.unsubscribe().then(function (ok) { if (ok === false) throw new Error('not given up'); }).then(function () { subKnown(false);
         // The browser has given the address up: from here no push can reach this phone, whatever the logger answers.
         // The alerts stop saying "push to this device" now, not when the logger confirms. (With the logger refusing,
         // the panel said the sign-off was not confirmed and every alert under it still said it would be pushed here.)
@@ -2237,7 +2391,7 @@
         var o = s.out || {}; var bits = []; var say1 = function (n, one, many) { if (n) bits.push(n + ' ' + (n === 1 ? one : many)); };
         say1(o.target, 'sold at its target', 'sold at their target'); say1(o.settledWon, 'held and won', 'held and won'); say1(o.settledLost, 'held and lost', 'held and lost'); say1(o.settledOther, 'settled at a set amount', 'settled at a set amount');
         say1(o.timeoutUp, 'timed out ahead', 'timed out ahead'); say1(o.timeoutDown, 'timed out behind', 'timed out behind'); say1(o.cancelled, 'cancelled by its own stop', 'cancelled by their own stop');
-        var left = []; if (o.missed) left.push(o.missed + ' with no sellable quote at the exit'); if (o.void) left.push(o.void + ' never priced'); if (o.flagged) left.push(o.flagged + ' opened from an input later corrected');
+        var left = []; if (o.missed) left.push(o.missed + ' with no sellable quote at the exit'); if (o.void) left.push(o.void + ' never priced'); if (o.flagged) left.push(o.flagged + ' opened from an input later corrected'); if (o.unconfirmed) left.push(o.unconfirmed + ' settled with the result not yet confirmed by Kalshi');
         // How they ended and whether they made money are two different counts. A target can be reached at a loss once
         // both fees are paid, so "sold at its target" is never read as "profitable".
         // A wallet add is a mark, not a trade: the price an hour later against the price when it was seen, with no fee,
@@ -2331,12 +2485,16 @@
     if (!pu.url || (al.gAt && Date.now() - al.gAt < 300000)) return; al.gAt = Date.now();
     lg('/brief').then(function (d) { var m = {}; (d.whales || []).forEach(function (w) { m[w.whale + '|' + w.cat] = w; }); al.grades = m; if (al.data && location.hash === '#alerts') renderAlerts(); }).catch(function () {});
   }
+  // The window the scan covers, in words, and a wallet's net change in shares over it. Recent buying, the change in
+  // shares and what is held now are three figures on a card, and each is labelled as what it is.
+  function scanWindow() { var m = al.data && has(al.data.minutes) ? al.data.minutes : 180; return m % 60 === 0 ? (m / 60 === 1 ? 'hour' : m / 60 + ' hours') : m + ' minutes'; }
+  function shareChange(a) { return has(a.shares) ? (a.shares > 0 ? '+' : a.shares < 0 ? '−' : '') + Math.abs(Math.round(a.shares)).toLocaleString() + ' shares' : null; }
   function alertCard0(a) {
     var c = el('button', 'bet'); c.type = 'button';
     var who = el('div', 'who'); add(who, el('b', '', a.whale), el('span', '', ago(a.last)));
     if (a.sell) { // a strong wallet getting out, cutting back, or changing sides
       add(c, who, el('div', 'bet-t', a.kind === 'switch' ? 'Switched from ' + a.outcome + ' to ' + a.to : a.kind === 'exit' ? 'Sold out of ' + a.outcome : 'Sold ' + usd(a.sold) + ' of ' + a.outcome), el('div', 'sub', a.title),
-        trio([['Sold', usd(a.sold)], ['Sold at', has(a.price) ? cents(a.price) : '–'], [a.kind === 'switch' ? 'Bought ' + last(a.to) : 'Still holds', a.kind === 'switch' ? usd(a.bought) : a.heldShares === null || a.heldShares === undefined ? 'Not read' : a.dust ? 'Under 1 share' : a.left ? usd(a.left) : a.kind === 'exit' ? 'Nothing' : 'Under $1']]), // "Nothing" only for a confirmed exit
+        trio([['Sold', usd(a.sold)], ['Sold at', has(a.price) ? cents(a.price) : '–'], [a.kind === 'switch' ? 'Bought ' + last(a.to) : 'Still holds', a.kind === 'switch' ? usd(a.bought) : a.heldShares === null || a.heldShares === undefined ? 'Not read' : a.dust ? 'Under 1 share' : a.left ? usd(a.left) : a.kind === 'exit' ? 'Nothing' : (a.left === null || a.left === undefined) && a.heldShares >= 1 ? Math.round(a.heldShares).toLocaleString() + ' shares' : 'Under $1']]), // "Nothing" only for a confirmed exit; shares, not dollars, when the holdings gave no cost for them
         el('div', 'small', 'Net of anything it bought on the same side in the last 3 hours. A sale can be taking profit, cutting a loss or freeing up cash: the tape does not say which.'));
       var sf = el('div', 'foot'); add(sf, el('span', 'chip good', a.cat + ' record ' + signed(a.rec.net) + (a.rec.n ? ' over ' + a.rec.n : '')), el('span', 'chip', a.kind === 'switch' ? 'Switch' : a.kind === 'exit' ? 'Exit' : 'Sale')); if (al.fresh[a.id]) sf.appendChild(el('span', 'chip window', 'New')); c.appendChild(sf);
       c.disabled = false; return c;
@@ -2345,13 +2503,16 @@
       var g = a.net; var weak = a.lean === 'hedged';
       add(c, who, el('div', 'bet-t', (weak ? 'Leans ' : 'On ') + a.outcome + (weak ? ', but works both sides' : '')), el('div', 'sub', a.title),
         trio([['Paid if ' + last(a.outcome) + ' win', usd(g.for)], ['Paid if ' + last(a.other) + ' win', usd(g.against)], [last(a.outcome) + ' now', has(a.cur) ? cents(a.cur) : '–']]),
-        el('div', 'small', 'Bought in the last 3 hours: ' + g.adds.map(function (x) { return usd(x.usd) + ' of ' + x.outcome + ' at ' + cents(x.paid); }).join(', ') + '.'));
+        el('div', 'small', 'Bought in the last ' + scanWindow() + ': ' + g.adds.map(function (x) { return usd(x.usd) + ' of ' + x.outcome + ' at ' + cents(x.paid); }).join(', ') + '.' + (shareChange(a) ? ' Net change over that time: ' + shareChange(a) + ' of ' + a.outcome + ' (bought minus sold, the other side counted against).' : '') + ' The two "Paid if" figures are what it holds now, not what it just bought.'));
+      // The holdings behind the two figures were not all read: they are what is known, not the whole position.
+      if (a.bookPartial) { var fp = el('div', 'flag'); add(fp, icon('alert'), el('span', '', 'Known so far, not its whole position: its other holdings could not all be read, so a leg on the other side may be missing.')); c.appendChild(fp); }
       if (weak || a.quiet) { var fw = el('div', 'flag'); add(fw, icon('alert'), el('span', '', (a.quiet ? 'Its latest buying was on ' + a.other + ', the smaller side, so it is cutting this position, not adding to it. ' : '') + (weak ? 'The two payouts are close, so this is a weak lean. Wallets that buy both sides are often making the market, not picking a winner.' : ''))); c.appendChild(fw); }
       var gf = el('div', 'foot'); gf.appendChild(el('span', 'chip good', a.cat + ' record ' + signed(a.rec.net) + (a.rec.n ? ' over ' + a.rec.n : ''))); if (al.fresh[a.id]) gf.appendChild(el('span', 'chip window', 'New')); c.appendChild(gf);
       c.addEventListener('click', function () { openSheet(alertBet(a), { whales: [{ name: a.whale }] }); }); return c;
     }
     add(c, el('span', 'av', a.whale.replace(/^0x/, '').charAt(0)), who, el('div', 'bet-t', a.lean === 'against' ? 'Hedged with ' + usd(a.added) + ' of ' + (a.outcome || 'one side') : (a.fresh ? 'Opened ' : 'Added ') + usd(a.added) + ' on ' + (a.outcome || 'one side')), el('div', 'sub', a.title),
-      trio([['Bought at', cents(a.paid)], ['Stake now', usd(a.stake)], ['Price now', has(a.cur) ? cents(a.cur) : '–', !has(a.cur) || Math.abs(a.cur - a.paid) < 0.005 ? '' : a.cur > a.paid ? 'up' : 'down']]));
+      trio([['Bought at', cents(a.paid)], ['Stake now', usd(a.stake)], ['Price now', has(a.cur) ? cents(a.cur) : '–', !has(a.cur) || Math.abs(a.cur - a.paid) < 0.005 ? '' : a.cur > a.paid ? 'up' : 'down']]),
+      el('div', 'small', 'The headline is buying in the last ' + scanWindow() + ', net of sales' + (shareChange(a) ? ' (' + shareChange(a) + ' over that time)' : '') + '. "Stake now" is everything it holds on this outcome, at cost: a different figure.'));
     // one buy is not the whole bet: say so when the wallet holds as much or more the other way
     var n = a.net; var side = a.outcome || 'this side';
     if (n && a.lean !== 'for') {
@@ -2359,6 +2520,7 @@
       add(w, icon('alert'), el('span', '', (a.lean === 'against' ? 'This is a hedge, not a bet on ' + side + '. ' : 'Partly hedged. ') + 'The wallet is paid ' + usd(n.for) + ' if ' + side + ' wins and ' + usd(n.against) + ' if not' + (leg ? ', mostly through ' + leg.outcome + ' on "' + leg.title + '"' : '') + '.' + (a.lean === 'against' ? ' Its real position is against ' + side + '.' : '')));
       c.appendChild(w);
     }
+    if (a.seriesUnsure) c.appendChild(el('div', 'small', 'This is a side market. Where this wallet stands on the match itself could not be read whole, so nothing is said about it.'));
     if (a.series) c.appendChild(el('div', 'small', 'This is a side market. On the match itself this wallet is paid ' + usd(a.series.for) + ' if ' + a.series.lead + ' win and ' + usd(a.series.against) + ' if ' + a.series.other + ' win.'));
     var foot = el('div', 'foot'); foot.appendChild(el('span', 'chip good', a.cat + ' record ' + signed(a.rec.net) + (a.rec.n ? ' over ' + a.rec.n : '')));
     if (a.lean === 'against') foot.appendChild(el('span', 'chip', 'Hedge'));
@@ -2406,6 +2568,7 @@
   document.addEventListener('visibilitychange', function () { if (!document.hidden) loadAlerts(); });
 
   $('back').addEventListener('click', function () { location.hash = lastList || '#'; });
+  if ($('gBack')) $('gBack').addEventListener('click', function () { location.hash = lastList || '#'; });
   $('wBack').addEventListener('click', function () { location.hash = '#'; }); $('mBack').addEventListener('click', function () { location.hash = '#'; });
   $('qIcon').appendChild(icon('discover'));
   $('q').addEventListener('input', function () { D.q = $('q').value.trim().toLowerCase(); renderDiscover(); });
@@ -2434,7 +2597,7 @@
   $('actSave').addEventListener('click', function () { if (!cur.event) return; toggleWatch(cur.event, cur.d ? titleOf(cur.d) : cur.event); paintSave(); });
   $('actAlert').addEventListener('click', function () { if (cur.d) alertSheet(cur.d); });
   $('actTrade').addEventListener('click', function () { if (cur.d) tradeSheet(cur.d); });
-  withSub(function (sub) { pu.on = !!sub; });
+  withSub(function (sub) { pu.on = !!sub; if (subMoved(sub) && location.hash === '#alerts') { renderPush(); renderRules(); } });
   // What is still owed to the logger from an earlier visit is sent when the app opens, not only when Alerts is: a
   // sign-off it has not confirmed, and alerts removed here that it has not confirmed switching off.
   finishOff(false); if (Object.keys(G).length || R.some(function (r) { return r.retire; })) pullRules();
@@ -2446,7 +2609,9 @@
     if (!k || k === 'ce-rules' || k === 'ce-rules-gone') { freshR(); if (location.hash === '#alerts') renderRules(); refreshMarks(); }
     if (!k || k === 'ce-journal') { freshJ(); if (location.hash === '#positions') renderJournal(true, true); else if (cur.d) calcOut(cur.d); }
   });
+  if (Desk) { Desk.visit(); ['pointerdown', 'touchstart', 'keydown', 'wheel'].forEach(function (k) { var dv = $('discoverView'); if (dv) dv.addEventListener(k, function () { D.touch = Date.now(); }, { passive: true }); }); }
   route();
+  if (Desk) document.addEventListener('visibilitychange', function () { if (!document.hidden) Desk.visit(); }); // coming back after a while is a new visit: what was last looked at becomes the baseline
   setInterval(function () { if (document.hidden || cur.event) return; if (onDiscover()) loadDiscover(); else if (location.hash === '#watch') loadWatch(); else if (location.hash === '#positions') posTick(); }, LIST_MS);
   document.addEventListener('visibilitychange', function () { if (document.hidden) return; if (cur.event) loadDetail(); else if (location.hash === '#whales') loadWhaleboard(); else if (onDiscover()) loadDiscover(); else if (location.hash === '#watch') loadWatch(); else if (location.hash === '#positions') posTick(); checkRules(); if (!feed.timer) loadFeed(); });
 })();

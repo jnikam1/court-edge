@@ -29,7 +29,7 @@ const r2 = (x) => Math.round(x * 100) / 100;
 const r3 = (x) => Math.round(x * 1000) / 1000;
 const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
 const mid = (b, a) => (num(b) !== null && num(a) !== null && a > 0 ? (b + a) / 2 : null);
-export const cents = (x) => Math.round(x * 100) + '¢';
+export const cents = (x) => { const v = Math.round(x * 1000) / 10; return (v === Math.round(v) ? Math.round(v) : v.toFixed(1)) + '¢'; }; // to the tenth of a cent when the price is not a whole one
 
 // When a plan opened now must be out: now plus the setup's life, or null for a setup that is held to the result.
 export const exitBy = (setup, now) => { const S = SETUPS[setup]; return S && S.life ? now + S.life : null; };
@@ -62,7 +62,9 @@ export const gameModel = (lg, preA, leadA, period, clock) => core.winProb(lg, pr
 
 // g: this minute's row from the app. prev: the same game a minute ago (or null). preA: a's price just before the start.
 export function gameSignals(g, prev, preA, now) {
-  const out = []; if (!g || g.state !== 'live' || num(preA) === null || num(g.sa) === null || num(g.sb) === null) return out;
+  // g.h: the game is postponed, cancelled, suspended, delayed or a forfeit. Its clock is not running and it may not be
+  // finished today, so no setup that reads the score against the clock is opened on it.
+  const out = []; if (!g || g.h || g.state !== 'live' || num(preA) === null || num(g.sa) === null || num(g.sb) === null) return out;
   const mA = gameModel(g.lg, preA, g.sa - g.sb, g.period, g.clock); if (mA === null) return out;
   const f = fracLeft(g.lg, g.period, g.clock);
   const S = (k) => ({ bid: k === 'a' ? num(g.ab) : num(g.bb), ask: k === 'a' ? num(g.aa) : num(g.ba), name: (k === 'a' ? g.an : g.bn) || (k === 'a' ? g.a : g.b), ticker: k === 'a' ? g.at : g.bt, askSize: k === 'a' ? g.aq : g.bq, model: k === 'a' ? mA : r3(1 - mA), lead: k === 'a' ? g.sa - g.sb : g.sb - g.sa });
@@ -124,7 +126,7 @@ export function fightSignals(g, now) {
 // UFC money test: at least $10k traded on a bout in the last 10 minutes with 70% or more of it on one fighter.
 // Opened once per fighter before the fight and once per round, two ways: sold after 15 minutes, and held to the result.
 export function flowSignals(g, now) {
-  if (!g || (g.lg !== 'ufc' && g.lg !== 'nfl') || g.state === 'closing' || !Array.isArray(g.f10)) return [];
+  if (!g || g.h || (g.lg !== 'ufc' && g.lg !== 'nfl') || g.state === 'closing' || !Array.isArray(g.f10)) return []; // (g.h: not on a game that is off its normal course)
   const nfl = g.lg === 'nfl'; const a = num(g.f10[0]) || 0; const b = num(g.f10[1]) || 0; const tot = a + b; if (tot < (nfl ? 25000 : 10000)) return []; // NFL games trade far more, so the bar is higher
   const k = a >= b ? 'a' : 'b'; const share = Math.max(a, b) / tot; if (share < 0.7) return [];
   const ask = k === 'a' ? num(g.aa) : num(g.ba); if (ask === null || ask < 0.1 || ask > 0.9) return [];
@@ -317,6 +319,7 @@ export function summarize(rows) {
     if (o.kind === 'open') { s.open++; continue; }
     if (o.kind === 'void') { s.out.void++; continue; }
     if (o.kind === 'missed') { s.out.missed++; continue; }
+    if (o.kind === 'unconfirmed') { s.out.unconfirmed = (s.out.unconfirmed || 0) + 1; continue; } // settled, and Kalshi has not been heard to confirm it: shown as a count, in no score (core.outcome)
     if (o.result === 'none') continue;
     s.n++; s.net += r.net; if (num(r.t) !== null) { s.from = s.from === null ? r.t : Math.min(s.from, r.t); const e = num(r.exit_t) !== null ? r.exit_t : r.t; s.to = s.to === null ? e : Math.max(s.to, e); }
     if (o.result === 'won') s.won++; else if (o.result === 'lost') s.lost++; else s.flat++;

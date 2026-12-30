@@ -175,7 +175,7 @@ const board = (S, row) => { S.app['/api/sports'] = { t: S.now(), games: [row], t
   // ================================================================== M1: the page matches what was just done
   await check('M1 sheets and timers: a sheet closes when the page moves on, Save records once however many times it is tapped, deleting a position takes two taps, and leaving a matchup stops every timer it started', async () => {
     let P = await gamePage(); pickDenver(P); P.els.actTrade.click(); assert.strictEqual(P.els.sheet.hidden, false);
-    assert.ok(P.button(P.els.sheetIn, 'Close'), 'the sheet has a Close button'); assert.strictEqual(P.els.sheetIn.all.find((e) => e.tagName === 'H3').id, 'sheetTitle', 'and is named by its heading'); assert.ok(/aria-labelledby="sheetTitle"/.test(read('index.html')) && /id="live" role="status" aria-live="polite"/.test(read('index.html')));
+    assert.ok(P.button(P.els.sheetIn, 'Close'), 'the sheet has a Close button'); assert.strictEqual(P.els.sheetIn.all.find((e) => e.tagName === 'H3').id, 'sheetTitle', 'and is named by its heading'); assert.ok(/aria-labelledby="sheetTitle"/.test(read('index.html')) && /id="srLive" role="status" aria-live="polite"/.test(read('index.html')));
     const save = P.button(P.els.sheetIn, 'Save position'); await P.go('#positions');
     assert.strictEqual(P.els.scrim.hidden, true, 'the sheet was left open over Positions'); save.click(); // a tap that lands late
     assert.strictEqual(P.read('journal').length, 0, 'and a Save on a sheet that has gone records nothing (it used to confirm a Denver position under a screen that said there were none)');
