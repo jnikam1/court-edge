@@ -236,8 +236,10 @@ async function linked(tag, more) {
         for (let i = 0; i < n; i++) put.run('w-' + i, S.now(), 'whale', JSON.stringify({ id: 'w-' + i, kind: 'whale', t: S.now(), title: 'Wallet note ' + i, body: 'x' }));
         let seen = 0; for (let minute = 0; minute < 16; minute++) { await S.run(0); while (seen < S.pushes.length) { events.push({ waitUntil: (p) => { pending = p; } }); await pending; seen++; } S.clock += 60000; }
         const real = shown.filter((t) => t !== 'plain');
-        // every try refused: the three are on the screen, the logger does not know, and the fourth waits (the limit of what a phone can do alone)
-        if (refuse === 3) { assert.strictEqual(new Set(real).size, 3, 'control: with every try refused only the first three can be shown'); continue; }
+        // Every try of the first acknowledgement refused. This case used to be pinned here as a limit ("only the first
+        // three can be shown": the logger wakes a phone for the rest of a burst only when it acknowledges). The logger
+        // now books one more wake-up when it hands shared notes over and takes it back on any acknowledgement, so the
+        // fourth is shown two minutes on, once. The expectation was raised from three to all four, shown once each.
         assert.deepStrictEqual([real.length, new Set(real).size], [n, n], JSON.stringify({ n, refuse, shown: real.length, wakes: S.pushes.length }));
       } finally { S.done(); }
     }

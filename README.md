@@ -196,7 +196,44 @@ The reviewer ran the same private suites against 567c0dc and against 2aab302 and
 
 **Left as it is, on purpose.** After the browser replaces a phone's push address the old one is signed off and the new one waits for a tap: a sign-up is never made without one. A holdings list that was not read whole still produces the alert, marked as partial and never called the whole position. A player listed twice in one report takes the entry with the newer date.
 
-**Still not verified:** the reviewer's own cases (not available here); a status change that arrives with a date older than the one already held; a player whose name and status both change under the same source id.
+**Still not verified then:** the reviewer's own cases (they were shared afterwards: see the next section); a status change that arrives with a date older than the one already held (fixed there); a player whose name and status both change under the same source id (still open).
+
+### What the first run of the reviewer's suites here changed (December 29, 2026)
+
+The reviewer's four suites (96 cases) were then shared and run here unchanged, from a clean export of each revision, on Node 24: 61 of 96 on 567c0dc and on 2aab302, as the reviewer had found, and 64 on 1f4ee7b. Each of the 32 that still failed was traced to its cause. All 32 were real: no case failed because of its harness, and none was set aside as a matter of taste. They are fixed, and the 96 pass. The suites themselves are not in this repository. `scripts/followup8-checks.js` pins each fix on made-up inputs of our own (17 checks, every one failing on 1f4ee7b), and one older check was raised (see the end of this section).
+
+**The page.**
+
+- **Prices finer than a cent.** A bid between two cents read as the higher one on the quote strip and the alert sheet, beside a valuation that gave it exactly. An alert kept a fraction above a cent read as that cent and did not go off there. Prices are shown to the tenth of a cent when they are not whole, on the page, the desk, the server's reads and the logger's messages ("Reached with 71.3¢ bid").
+- **Target and stop both changed in another tab.** Only the target was named. The sheet kept the stop typed here while saying it showed what is stored, and the next Save wrote it over the other tab's. Both are named, both boxes go back to what is stored.
+- **Editing an alert whose market left the game's listing.** The sheet opened on whichever team sat in the alert's old seat, and Save with nothing changed moved a Denver alert to Kansas City. It is edited as the alert it is.
+- **Positions after the phone's sign-up is gone.** The card went on reading "Alert on" until the next refresh. It is redrawn when the page learns.
+
+**Delivery.**
+
+- **A push still waiting when a late change gets through.** An alert reached while the push service was down, then paused (or its level moved and reached on screen) while the logger could not be reached: when the phone was back the old hit's push still went out. The owed change now switches the logger's copy off, which is what takes a waiting push back.
+- **An old level after a save the device refused.** Target raised from 80¢ to 90¢ with no room to store the alert's change, then 81¢ seen on screen: the 90¢ alert was made and 80¢ stayed armed on the logger beside it.
+- **A sign-off held up on the way.** It arrived after the phone had signed up again on the same address, and removed the new sign-up. The logger now tells the phone which sign-up it holds (`gen`), the phone names it when it signs off, and a sign-off naming an older one removes nothing. One that names none is treated as before.
+- **Every acknowledgement of a burst lost.** The fourth of four wallet notes was never shown, because only an acknowledgement asked for another wake-up. The logger books one wake-up two minutes on whenever it hands shared notes over, and takes it back on any acknowledgement: at most one a phone a quarter of an hour.
+
+**Sports and wallets.**
+
+- **Injury entries dated before the one held** are older copies of the report and change nothing (`inj.et` keeps the entry's own date). An hours-old clearance was announced as an upgrade.
+- **Tennis, a scoreboard only the match page found.** The page went by Kalshi's set market alone and gave a set-break call on a match its own scoreboard showed as stopped, over, or into the second set.
+- **Money flow.** A trade in the first second both tapes are whole from was left out of a window called covered, so one side's money went missing from the split.
+- **Wallets.** A sale under a slug that read as no category did not cancel a purchase on the same market. The other outcome of the match's own market, listed with no slug or no event, was not counted against a purchase. A balance below zero, or the sold outcome named at the other place in the market, was "sold out".
+- **UFC, two bouts at the same listed minute.** Which was next went by the order Kalshi listed them in. It goes by which is in the cage; with neither, or with a bout missing from the list at that minute, nothing is opened.
+
+**Paper trades and the evaluation.**
+
+- **Closed Polymarket markets.** A price given as nothing was read as $0, a loss; both outcomes at $1, a win. A closed market settles a trade only when its prices are amounts from $0 to $1 that come to a dollar.
+- **What is due comes first.** 200 wallet trades with nothing due used up the Polymarket budget ahead of one whose mark was due; 300 fifteen-minute samples just opened came ahead of a five-minute sample whose window was about to close.
+- **A settlement Kalshi has not confirmed.** An old settled trade asked about while Kalshi did not answer stayed a win in every score. It keeps what was recorded and is in no score until Kalshi answers (`signals.asked`); not yet asked about, it counts as recorded.
+- **The evaluation's reader.** One `/games` object saved with indentation could not be read, and the "tracked" list of a `/signals` answer was left out of the plan summary.
+
+**One expectation of ours was raised.** `scripts/followup4-checks.js` pinned "with every try of the acknowledgement refused, only the first three of four can be shown" as the limit of what a phone can do alone. The reviewer's case asks for all four, and the follow-up wake-up above gives them, so that check now expects four, each shown once. No other existing assertion was changed.
+
+**Left open for the owner, as before:** signing a phone up again by itself after the browser replaces its push address, and whether a holdings list that was not read whole should still produce an alert.
 
 ### Research that is not in this build
 
@@ -410,7 +447,7 @@ Its push address (the key to its alerts there), its armed alerts and switch-off 
 
 ## Checks
 
-`npm test` runs `scripts/checks.js`, `scripts/review-checks.js`, `scripts/audit-checks.js`, `scripts/followup-checks.js`, `scripts/followup2-checks.js`, `scripts/followup3-checks.js`, `scripts/followup4-checks.js`, `scripts/game-checks.js`, `scripts/desk-checks.js`, `scripts/followup5-checks.js`, `scripts/followup6-checks.js` and `scripts/followup7-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
+`npm test` runs `scripts/checks.js`, `scripts/review-checks.js`, `scripts/audit-checks.js`, `scripts/followup-checks.js`, `scripts/followup2-checks.js`, `scripts/followup3-checks.js`, `scripts/followup4-checks.js`, `scripts/game-checks.js`, `scripts/desk-checks.js`, `scripts/followup5-checks.js`, `scripts/followup6-checks.js`, `scripts/followup7-checks.js` and `scripts/followup8-checks.js`, all offline: the network, the clock, the database, the page and the phone are faked in `scripts/harness.js`. `node scripts/tennis-benchmark.js [other-checkout]` times the tennis calculation and compares every number with another checkout.
 
 `scripts/browser/desk.js` is the one check that needs a real browser, so it is not part of `npm test` and does not run in the pull-request workflow. With Playwright installed, `node scripts/browser/desk.js [folder-for-screenshots]` starts `scripts/dev.js`, answers every `/api` call itself from the sample game, refuses any request that is not to this machine, and draws the board and the desk at 320, 390 and 1280 CSS pixels, with 22px text at 320 and 390, in dark colours, with reduced motion and with forced colours (the system's high-contrast palette). It checks sideways scroll, clipped controls, 44px targets, keyboard order and focus under the fixed bars, focus and typed text when a section is redrawn, text contrast in light, dark and forced colours, names on every field, table, drawing and group, the one score animation, and each state (before kick-off, in play, final, level in overtime, won in overtime, postponed, status not given, partial, stale, market gone). `ONLY=w390,w1280` runs just those configurations. It is a Chromium check: it says nothing about Safari on a phone, and nothing about whether a person understands the screen in five seconds.
 
