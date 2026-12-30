@@ -41,6 +41,7 @@
   // ---------- list ----------
   function stateText(m) {
     var w1 = m.set1 && m.set1.winner ? last(m[m.set1.winner].name) : null;
+    if (m.paused && m.state !== 'closing') return 'Stopped' + (m.state === 'set2' ? ' in set 2' : m.state === 'decider' ? ' in the deciding set' : m.state === 'set1' ? ' in set 1' : ''); // the scoreboard says it has started and is not in play
     if (m.state === 'set2') return (m.inWindow ? 'Set break · ' : 'Set 2 · ') + 'set 1 to ' + w1 + (has(m.since) ? ' · ' + mins(m.since) : '');
     if (m.state === 'decider') return 'Deciding set';
     if (m.state === 'closing') return 'Finished · settling';
@@ -846,10 +847,10 @@
     var st = live ? stateText(m) : stateText(m).replace(/^Starts /, '');
     var Dk = typeof Desk !== 'undefined' ? Desk : null; // (by name: the cards are also drawn on their own in the checks, without the desk)
     if (Dk && live && m.state !== 'closing') { var fl = Dk.tennisFlags(m, f); if (fl.length) { ctx = ctx || el('div', 'ctx'); fl.forEach(function (x) { ctx.appendChild(x); }); } } // break point, tie-break, new set: only what the point score itself establishes
-    return wrapCard(matchRow(m, { chg: Dk ? Dk.cardChange(m, 'tennis') : null, lg: m.tournament || m.tourLabel || m.tour || 'Tennis', st: st, live: live && m.state !== 'closing', cells: cells, srv: f ? f.server : null, sub: !sets && m.set1 && m.set1.winner ? [m.set1.winner === 'a' ? 'won set 1' : '', m.set1.winner === 'b' ? 'won set 1' : ''] : null, ctx: ctx }), m);
+    return wrapCard(matchRow(m, { chg: Dk ? Dk.cardChange(m, 'tennis') : null, lg: m.tournament || m.tourLabel || m.tour || 'Tennis', st: st, live: live && m.state !== 'closing' && !m.paused, cells: cells, srv: f ? f.server : null, sub: !sets && m.set1 && m.set1.winner ? [m.set1.winner === 'a' ? 'won set 1' : '', m.set1.winner === 'b' ? 'won set 1' : ''] : null, ctx: ctx }), m);
   }
   // A game that is off its normal course says so, in place of a clock or a start time.
-  var HALT_WORD = { postponed: 'Postponed', canceled: 'Cancelled', suspended: 'Suspended', delayed: 'Delayed', forfeit: 'Forfeit' };
+  var HALT_WORD = { postponed: 'Postponed', canceled: 'Cancelled', suspended: 'Suspended', delayed: 'Delayed', forfeit: 'Forfeit', unsure: 'Status not given' }; /* unsure: the scoreboard gives no status, or says in play and completed at once */
   function gState(m) {
     if (m.halt && HALT_WORD[m.halt]) return HALT_WORD[m.halt] + (m.halt === 'suspended' || m.halt === 'delayed' ? (m.text && !new RegExp(m.halt, 'i').test(m.text) ? ' · ' + m.text : '') : '');
     if (m.league === 'ufc' && m.state === 'upcoming') return m.nearCertain ? 'Priced as decided, not confirmed' : m.when || 'Upcoming'; // a 97c bid is a price: the bout is over when Kalshi or the scoreboard says so
@@ -2005,7 +2006,11 @@
     var del = btn('Delete', function () {
       if (!del.armed) { del.armed = true; del.textContent = 'Tap again to delete'; if (typeof holdRedraw === 'function') holdRedraw(4000); setTimeout(function () { del.armed = false; del.textContent = 'Delete'; }, 4000); return; }
       // delete from the journal as it is stored now, by id, not from this tab's copy of it
-      var gone = journalDo(function (list) { for (var i = list.length - 1; i >= 0; i--) if (list[i].id === x.id) list.splice(i, 1); });
+      // ...and only while it is still the open position this card shows. Closed in another tab since (sold, won, lost),
+      // it is a result on record now: this button is not the one that removes results, and it used to remove it, where
+      // the other buttons on this card (sell, won, lost, edit) all refuse. The closed list's own Delete does the reverse.
+      var gone = journalDo(function (list) { for (var k = 0; k < list.length; k++) if (list[k].id === x.id && list[k].status !== 'open') return 'closed'; for (var i = list.length - 1; i >= 0; i--) if (list[i].id === x.id) list.splice(i, 1); });
+      if (!gone.ok && gone.why === 'closed') { del.armed = false; renderJournal(true, true); say('Already closed', 'This position was closed in another tab, so it was not deleted. It is with your closed positions now, and can be deleted there.'); return; }
       if (!gone.ok) { renderJournal(true, true); if (gone.why === 'unreadable') say('Positions could not be read', 'The positions saved on this device could not be read, so nothing was changed.'); else say('Not saved', STORE_FAIL); return; }
       var had = (typeof freshR === 'function' ? (freshR(), ownAll(x)) : rules).length; var left = dropOwn(x); renderJournal(true, true);
       // Said only when it is true, and at this moment what is true is that the removal has been ASKED for: the logger
@@ -2243,7 +2248,14 @@
   var isHome = window.navigator.standalone === true || (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches);
   if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js').catch(function () {}); }
   var keyBytes = function (b) { var p = '='.repeat((4 - b.length % 4) % 4); var raw = atob((b + p).replace(/-/g, '+').replace(/_/g, '/')); var out = new Uint8Array(raw.length); for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i); return out; };
-  var lg = function (path, body) { return fetch(pu.url.replace(/\/+$/, '') + path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }).then(function (r) { return r.json().then(function (d) { if (d && d.error) { var e = new Error(d.error); e.status = r.status; throw e; } if (r.ok === false) { var e2 = new Error('The alert server answered ' + r.status); e2.status = r.status; throw e2; } return d; }); }); };
+  // A change (an alert saved, paused or deleted, a phone signed up or off, a choice kept) is confirmed only by the
+  // logger's own "ok". It says so on every change it makes. An answer that came back 200 with nothing in it, or with
+  // something that is not the logger's ({} from a proxy, a bare word), used to count: Pause then read "Paused" while
+  // the logger still had the alert switched on, and the phone was pushed for it.
+  var LG_CHANGES = { '/rules': 1, '/rules/delete': 1, '/subscribe': 1, '/unsubscribe': 1, '/prefs': 1 };
+  var lg = function (path, body) { return fetch(pu.url.replace(/\/+$/, '') + path, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : { cache: 'no-store' }).then(function (r) { return r.json().then(function (d) { if (d && d.error) { var e = new Error(d.error); e.status = r.status; throw e; } if (r.ok === false) { var e2 = new Error('The alert server answered ' + r.status); e2.status = r.status; throw e2; }
+    if (body && LG_CHANGES[path] === 1 && !(d && typeof d === 'object' && d.ok === true)) { var e3 = new Error('The alert server did not confirm the change.'); e3.status = r.status; e3.unconfirmed = true; throw e3; }
+    return d; }); }); };
   function renderPush() {
     var box = $('pBox'); box.replaceChildren();
     if (!isHome) box.appendChild(el('div', 'verdict watch', 'On an iPhone this only works from the Home Screen copy of the app. In Safari tap Share, then Add to Home Screen, then open Court Edge from the new icon and come back to this box.'));

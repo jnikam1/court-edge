@@ -203,7 +203,7 @@ export async function kalshiQuotes(tickers, now) {
         const bid = qn(m.yes_bid_dollars); const ask = qn(m.yes_ask_dollars); const res = String(m.result || '').toLowerCase();
         const open = core.marketOpen(m.status); // a closed market waiting to settle still shows its last quote: nobody can trade it
         got.set(m.ticker, { over: core.marketOver(m.status, m.result), bid: open && bid !== null && bid > 0 ? bid : null, ask: open && ask !== null && ask > 0 && ask < 1 ? ask : null, size: open && bid !== null && bid > 0 ? qn(m.yes_bid_size_fp) : null, askSize: open && ask !== null && ask > 0 && ask < 1 ? qn(m.yes_ask_size_fp) : null, at, status: m.status, tradable: open,
-          result: res === 'yes' || res === 'no' ? res : res === 'scalar' && qn(m.settlement_value_dollars) !== null ? 'scalar' : null, settle: qn(m.settlement_value_dollars) });
+          result: res === 'yes' || res === 'no' ? res : res === 'scalar' && payout(m.settlement_value_dollars) !== null ? 'scalar' : null, settle: payout(m.settlement_value_dollars) });
       }
     } catch (e) { for (const t of part) failed.add(t); }
   }
@@ -409,6 +409,9 @@ const sha = async (s) => b64u(await crypto.subtle.digest('SHA-256', new TextEnco
 const kUsd = (x) => '$' + (x >= 1e6 ? (x / 1e6).toFixed(1) + 'M' : Math.round(x / 1000) + 'k');
 const nul = (x) => (x === undefined || x === null || Number.isNaN(x) ? null : x);
 const HOT = ['Out', 'Doubtful', 'Questionable']; // statuses worth a phone alert
+// The statuses that say a player is better than he was. Anything else that is not HOT is a word this logger does not
+// know ("Under review") and is reported as the word it is: not as an upgrade, and with no paper trade on his side.
+const CLEAR = ['Active', 'Available', 'Probable', 'Day-to-day'];
 // No outside call may hold a run up: each one is given up on after a few seconds and counted as "did not answer".
 const within = (ms) => (typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(ms) } : {});
 const getJson = async (url) => { const r = await fetch(url, Object.assign({ headers: { Accept: 'application/json' } }, within(20000))); if (!r.ok) throw new Error(url.split('/api/')[1] + ' ' + r.status); return r.json(); };
@@ -714,13 +717,18 @@ async function runBrain(env, now, scan, sp, al, newAdds, news, notes) {
   }
   return { found: found.length, opened, windows: cover || undefined, unverifiedEnds: found.unverifiedEnds || undefined, inputError: found.inputError || undefined, correctedPregame: found.fixedPre || undefined, heldPregame: found.heldPre || undefined, refused: Object.keys(refused).length ? refused : undefined, open: nOpen, closed, rechecked: fixed, unmanaged: oldest && oldest.t ? Math.max(0, now - oldest.t) : 0 };
 }
+// What a contract paid when it settled at something other than yes or no (a draw, a no contest): a dollar amount from
+// 0 to 1, or null. A contract pays between nothing and a dollar. A value outside that (1.2, -0.1) is not a payout, and
+// was being taken for one: a paper trade bought at 45c was closed at "$1.20", 73.3c a contract after fees, more than
+// the contract can pay. With no usable value the market has no result yet, the same as a missing one.
+function payout(v) { if (v === undefined || v === null || (typeof v === 'string' && v.trim() === '')) return null; const n = Number(v); return Number.isFinite(n) && n >= 0 && n <= 1 ? n : null; }
 // Kalshi's confirmed result for one market: 'yes', 'no', or null while it is undecided or unreachable.
 async function kalshiResult(ticker) {
   // Returns 'yes', 'no', { scalar }, null while undecided, or undefined when Kalshi could not be asked. "Could not ask" is never taken for "undecided".
   const r = await fetch('https://api.elections.kalshi.com/trade-api/v2/markets/' + encodeURIComponent(ticker), Object.assign({ headers: { Accept: 'application/json' } }, within(6000))).then((x) => (x.ok ? x.json() : undefined)).catch(() => undefined);
   if (!r || !r.market) return undefined;
   const m = r.market; const res = String(m.result || '').toLowerCase();
-  if (res === 'scalar' && m.settlement_value_dollars !== undefined && m.settlement_value_dollars !== null && Number.isFinite(Number(m.settlement_value_dollars))) return { scalar: Number(m.settlement_value_dollars) }; // draw or no contest
+  if (res === 'scalar' && payout(m.settlement_value_dollars) !== null) return { scalar: payout(m.settlement_value_dollars) }; // draw or no contest
   return res === 'yes' || res === 'no' ? res : null;
 }
 // Polymarket prices by market, keyed by outcome name. Returns null when Polymarket cannot be reached, so nothing is marked on a guess.
@@ -917,6 +925,10 @@ async function tick(env) {
       if (!was && aid) { const same = byAid.get(i.lg + '|' + i.team + '|' + aid); // known under another spelling: the entry takes the new one, and stays one entry
         if (same && !seen.has(same.id) && !known.has(i.id)) { seen.add(same.id); put(env.DB.prepare('UPDATE inj SET id = ?, name = ? WHERE id = ?').bind(i.id, i.name, same.id)); was = same; } }
       if (was && was.tag === i.tag) { if (was.gone) put(env.DB.prepare('UPDATE inj SET gone = NULL WHERE id = ?').bind(i.id)); if (aid && !was.aid) put(env.DB.prepare('UPDATE inj SET aid = ? WHERE id = ? AND aid IS NULL').bind(aid, i.id)); continue; } // back on the list: he was never off it
+      // Listed this minute with no status (the report left it out, or sent something that is not a word): he is still
+      // on the report, and what was last known about him stands. Read as a status of its own, "Listed" took a
+      // quarterback who was Out, told the phone he was "upgraded to listed" and opened a paper trade on his side.
+      if (was && i.tag === 'Listed') { if (was.gone) put(env.DB.prepare('UPDATE inj SET gone = NULL WHERE id = ?').bind(i.id)); continue; }
       const up1 = env.DB.prepare('INSERT INTO inj (id, lg, team, name, tag, t, big, aid) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET tag = excluded.tag, t = excluded.t, big = excluded.big, gone = NULL, aid = COALESCE(excluded.aid, inj.aid)').bind(i.id, i.lg, i.team, i.name, i.tag, now, i.hi >= 4 ? 1 : 0, aid);
       if (firstInj) { put(up1); continue; }
       // a status change always counts. A name we have not seen before only counts if the report itself is recent.
@@ -925,11 +937,12 @@ async function tick(env) {
       const say = big && (was ? hot(was.tag) || hot(i.tag) : hot(i.tag) && i.t && now - i.t < 3 * 3600);
       const log1 = env.DB.prepare('INSERT INTO injlog (t, lg, team, name, was, now, event, mid, lo, hi, pushed) VALUES (?,?,?,?,?,?,?,?,?,?,?)').bind(now, i.lg, i.team, i.name, was ? was.tag : null, i.tag, i.event, nul(i.mid), nul(i.lo), nul(i.hi), say ? 1 : 0);
       changes++;
-      if (say && (i.tag === 'Out' || i.tag === 'Doubtful' || (was && hot(was.tag) && !hot(i.tag)))) news.push({ i, fade: hot(i.tag) });
+      const better = CLEAR.indexOf(i.tag) >= 0;
+      if (say && (i.tag === 'Out' || i.tag === 'Doubtful' || (was && hot(was.tag) && better))) news.push({ i, fade: hot(i.tag) });
       if (say) {
         const mins = i.start ? Math.round((i.start - now) / 60) : null; const when = mins === null ? '' : mins >= 90 ? ', starts in ' + Math.round(mins / 60) + 'h' : ', starts in ' + Math.max(0, mins) + ' min';
         tell({ id: 'i-' + i.id + '-' + i.tag + '-' + now, t: now, kind: 'injury', url: '/#m=' + i.event,
-          title: i.lg.toUpperCase() + ': ' + i.name + ' ' + (i.tag === 'Out' ? 'OUT' : (was && !hot(i.tag) ? 'upgraded to ' : '') + i.tag.toLowerCase()) + (was && hot(i.tag) ? ' (was ' + was.tag.toLowerCase() + ')' : ''),
+          title: i.lg.toUpperCase() + ': ' + i.name + ' ' + (i.tag === 'Out' ? 'OUT' : (was && !hot(i.tag) ? (better ? 'upgraded to ' : 'now listed as ') : '') + i.tag.toLowerCase()) + (was && (hot(i.tag) || !better) ? ' (was ' + was.tag.toLowerCase() + ')' : ''),
           body: i.teamName + ' v ' + i.vs + when + '. ' + (i.mid !== null && i.mid !== undefined ? i.teamName + ' ' + Math.round(i.mid * 100) + '¢ on Kalshi now. ' : '') + 'Rough worth ' + i.lo + ' to ' + i.hi + ' points (' + i.why + ').' }, up1, log1);
       } else put(up1, log1);
     }

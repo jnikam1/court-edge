@@ -72,6 +72,7 @@
     if (c.kind === 'correction') return 'Score corrected: ' + A + ' ' + c.was[0] + ', ' + B + ' ' + c.was[1] + ' became ' + c.now[0] + ' and ' + c.now[1] + '.';
     if (c.kind === 'lead') return c.now === 't' ? 'Now level.' : nm(c.now) + ' took the lead.';
     if (c.kind === 'score') { var bits = []; if (c.add[0]) bits.push(A + ' +' + c.add[0]); if (c.add[1]) bits.push(B + ' +' + c.add[1]); return bits.join(', ') + '.'; }
+    if (c.kind === 'halt' && (c.now === 'unsure' || (!c.now && c.was === 'unsure'))) return c.now ? 'The scoreboard no longer says where this game stands.' : 'The scoreboard says where this game stands again.';
     if (c.kind === 'halt') return c.now ? 'Now ' + (OFFW[c.now] || c.now) + '.' : 'No longer ' + (OFFW[c.was] || c.was) + '.';
     if (c.kind === 'started') return 'Started.';
     if (c.kind === 'state') return c.now === 'live' ? 'Now in play.' : c.now === 'final' || c.now === 'closing' ? 'Finished.' : 'Status changed.';
@@ -257,13 +258,14 @@
   // ----- scoreboard
   function statusText(d) {
     var s = d.status;
+    if (d.halt === 'unsure') return 'Status not given';
     if (s === 'postponed') return 'Postponed'; if (s === 'canceled') return 'Cancelled'; if (s === 'suspended') return 'Suspended'; if (s === 'delayed') return 'Delayed';
     if (d.state === 'live') return d.text || 'In play'; if (d.state === 'final') return (d.text && /ot/i.test(d.text) ? 'Final, overtime' : 'Final') + (d.market && d.market.state === 'settling' ? ' · market settling' : '');
     return d.start ? new Date(d.start * 1000).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ', ' + clockOf(d.start) : 'Not started';
   }
   function scoreBox(d, old, age) {
     var top = el('div', 'sb-top'); var live = d.state === 'live';
-    add(top, el('span', 'lg', d.label + (d.neutral ? ' · neutral site' : '')), el('span', 'st' + (live ? ' live' : ''), statusText(d)));
+    add(top, el('span', 'lg', d.label + (d.neutral ? ' · neutral site' : '')), el('span', 'st' + (live && !d.halt ? ' live' : ''), statusText(d))); /* no live mark beside "Suspended" or "Status not given": the card already left it off */
     if (d.replay) top.appendChild(el('span', 'chip', 'Looking back'));
     var rows = el('div', 'sb-rows'); var poss = d.sit && d.sit.poss ? (String(d.sit.poss) === String(d.a.id) ? 'a' : String(d.sit.poss) === String(d.b.id) ? 'b' : null) : null;
     ['a', 'b'].forEach(function (k) {
@@ -285,6 +287,7 @@
     if (live && !has(d.a.timeouts) && d.league === 'nfl') fresh.appendChild(document.createTextNode(' Timeouts are not in the feed right now.'));
     var out = [top, rows, fresh];
     if (old) out.push(flag(age === null ? 'When this score was read is not known. It may not be the score now.' : 'This score was read ' + span(age) + ' ago and could not be refreshed. It may not be the score now.'));
+    if (d.halt === 'unsure') out.push(flag('The scoreboard does not say where this game stands: it gives no status, or says in play and completed at once. The score and clock are what it listed. Nothing on this page is a live read.'));
     if (d.status === 'postponed' || d.status === 'canceled' || d.status === 'suspended') out.push(flag('This game is ' + statusText(d).toLowerCase() + '. Nothing on this page is a live read.'));
     return out;
   }
@@ -330,6 +333,7 @@
     var sinceTxt = sc.length ? sc.slice(0, 2).map(function (c) { return changeText(c, m); }).join(' ') : null;
     if (sinceTxt && d.state === 'live') { add(e, el('span', 'change-k', 'Since you looked at ' + clockOf(s.from)), el('p', '', sinceTxt + ' ' + short(d.a) + ' ' + d.a.score + ', ' + short(d.b) + ' ' + d.b.score + '.')); return e; }
     var l = d.plays.list; var k = null; for (var i = l.length - 1; i >= 0 && !k; i--) if (l[i].key === 'score' || l[i].key === 'turnover') k = l[i];
+    if (d.halt === 'unsure') { add(e, el('span', 'change-k', 'Status not given'), el('p', '', 'The scoreboard does not say where this game stands.')); return e; } // before "latest score": whether that play is the latest is the thing not known
     if (k && d.state === 'live') { add(e, el('span', 'change-k', (k.key === 'score' ? 'Latest score' : 'Latest turnover') + (k.period ? ' · ' + periodName(d.league, k.period) + (k.clock ? ' ' + k.clock : '') : '')), el('p', '', (k.side ? short(d[k.side]) + ': ' : '') + k.text + (k.score ? ' (' + short(d.a) + ' ' + k.score.a + ', ' + short(d.b) + ' ' + k.score.b + ')' : ''))); return e; }
     // A game that is off (postponed, cancelled, delayed) has no start time to give: the one it had no longer holds. It read "Starts Postponed."
     if (d.state === 'upcoming' && OFF[d.status]) { add(e, el('span', 'change-k', statusText(d)), el('p', '', 'This game is ' + OFF[d.status] + '.' + (d.status === 'canceled' ? '' : ' The scoreboard gives no new time' + (d.start ? '; it was listed for ' + new Date(d.start * 1000).toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' }) + ', ' + clockOf(d.start) : '') + '.'))); return e; }
@@ -741,7 +745,7 @@
     // the estimate, with what it does and does not know
     out.push(el('h3', '', d.model.label));
     if (has(d.model.b)) { var k2 = V.sel || 'a'; var pv = k2 === 'b' ? d.model.b : 1 - d.model.b; out.push(el('p', 'scn-say', team(d[k2]) + ' ' + Math.round(pv * 100) + '% to win.')); }
-    else out.push(el('div', 'small', { 'not-live': 'Only worked out while the game is in play.', halted: 'No estimate while the game is stopped: the clock is not running, and it may not be finished today.', 'no-pregame-price': 'No estimate: it needs a price from before kick-off, and there is none for this game.', 'no-score': 'No estimate: the score is not available.', 'start-not-confirmed': 'No estimate: the start time is not confirmed, so the pre-game price cannot be trusted.', clock: 'No estimate: the period and clock do not agree.' }[d.model.why] || 'No estimate.'));
+    else out.push(el('div', 'small', { 'not-live': 'Only worked out while the game is in play.', halted: 'No estimate while the game is stopped: the clock is not running, and it may not be finished today.', unsure: 'No estimate: the scoreboard does not say whether this game is in play.', 'no-pregame-price': 'No estimate: it needs a price from before kick-off, and there is none for this game.', 'no-score': 'No estimate: the score is not available.', 'start-not-confirmed': 'No estimate: the start time is not confirmed, so the pre-game price cannot be trusted.', clock: 'No estimate: the period and clock do not agree.' }[d.model.why] || 'No estimate.'));
     out.push(el('div', 'small', 'It knows ' + d.model.knows.join(', ') + (d.model.basis ? ' (' + d.model.basis + ')' : '') + '. It does not know ' + d.model.missing.join(', ') + '. Up four with the ball at the other one-yard line and up four defending your own are the same number to it. When it starts from a market price it is partly that market\'s own opinion.'));
     walletBox(d, out);
     return out;
