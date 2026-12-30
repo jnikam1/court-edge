@@ -123,6 +123,9 @@ function state(phase, o) {
   // o.espnState: which of the scoreboard's three bins the game is filed under ('pre', 'in', 'post'), when that is not
   // the phase's own. A postponed game is filed under 'post' and is not completed.
   if (o.espnState) st.type = Object.assign({}, st.type, { state: o.espnState, completed: false });
+  // o.completed: the "completed" mark, when it is not the phase's own (in play AND completed is a status that
+  // contradicts itself).
+  if (o.completed !== undefined) st.type = Object.assign({}, st.type, { completed: !!o.completed });
   return st;
 }
 function competitors(st, o) {
