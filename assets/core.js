@@ -158,12 +158,15 @@
   //   won / lost / flat   by the sign of net
   //   none                no result: still open, never priced, no sellable quote at the exit, or opened from an input
   //                       that was later corrected (flag)
+  //   unconfirmed         Retain the recorded settlement, but withhold it from
+  //                       scoring until an exchange check confirms it.
   function outcome(r) {
     if (!r) return { result: 'none', kind: 'none' };
-    var kind = r.flag ? 'excluded' : r.status === 'open' ? 'open' : r.status === 'void' ? 'void' : r.status === 'missed' ? 'missed'
+    var unconfirmed = r.status === 'settled' && r.verified !== 1 && !!r.ticker && r.setup !== 'whale_add';
+    var kind = r.flag ? 'excluded' : unconfirmed ? 'unconfirmed' : r.status === 'open' ? 'open' : r.status === 'void' ? 'void' : r.status === 'missed' ? 'missed'
       : r.status === 'target' ? 'target' : r.status === 'invalid' ? 'cancelled'
       : r.status === 'settled' ? (r.exit === 1 ? 'settledWon' : r.exit === 0 ? 'settledLost' : 'settledOther') : 'timeout';
-    var net = num(r.net); var counted = !r.flag && kind !== 'open' && kind !== 'void' && kind !== 'missed' && net !== null;
+    var net = num(r.net); var counted = !r.flag && kind !== 'open' && kind !== 'void' && kind !== 'missed' && kind !== 'unconfirmed' && net !== null;
     return { kind: kind, result: !counted ? 'none' : net > 0 ? 'won' : net < 0 ? 'lost' : 'flat', net: counted ? net : null };
   }
   // Does a point feed's games-per-set agree with the scoreboard on EVERY set? ga, gb: games won by a and by b, one
@@ -240,15 +243,29 @@
   // trim of the lighter side. A sale is known from the fills; when what is left could not be read, the note says so
   // and never says "nothing left". money: a function that formats dollars (each caller has its own).
   var WALLET_DUST = 0.01; // shares. Under this a wallet's balance is rounding, and it holds nothing; from here up to one share it still holds something
+  // Temporary evidence gaps must never acknowledge a fill. A confirmed hedge
+  // is different: recording it as seen prevents a later change in exposure
+  // from announcing an old trade as a new one.
+  function pendingAdd(a) {
+    return !!(a && !a.sell && (a.bookPartial || a.seriesUnsure || a.lean === 'unknown' ||
+      (a.net && a.net.unsure && a.net.unsure.length) ||
+      (a.net && Array.isArray(a.net.adds) && a.net.adds.some(function (x) { return !x.outcome; }))));
+  }
+  function directionalAdd(a) {
+    return !!a && !a.sell && !a.bookPartial && !a.quiet && !a.seriesUnsure &&
+      a.lean !== 'against' && a.lean !== 'unknown' &&
+      !(a.net && (a.net.both || (a.net.unsure && a.net.unsure.length) ||
+        (Array.isArray(a.net.adds) && a.net.adds.some(function (x) { return !x.outcome || x.outcome !== a.outcome; }))));
+  }
   function whaleNote(a, money) {
     var k = money || function (x) { return '$' + Math.round(x / 1000) + 'k'; }; var c = function (x) { return Math.round(x * 100) + '¢'; };
     var maker = !!(a.maker && a.maker.is); var where = a.title + (a.cat ? ' (' + a.cat + ')' : '');
     if (a.sell) {
-      var left = a.kind === 'switch' ? ', bought ' + k(a.bought) + ' of ' + a.to : a.heldShares === null || a.heldShares === undefined ? '. What it still holds could not be read' : a.dust ? ', under 1 share left' : a.left ? ', still holds ' + k(a.left) : a.kind === 'exit' ? ', nothing left' : '';
+      var left = a.kind === 'switch' ? ', bought ' + k(a.bought) + ' of ' + a.to : a.heldShares === null || a.heldShares === undefined ? '. What it still holds could not be read' : a.dust ? ', under 1 share left' : a.left ? ', still holds ' + k(a.left) : a.kind === 'exit' ? ', nothing left' : (a.left === null || a.left === undefined) && a.heldShares >= 1 ? ', still holds ' + Math.round(a.heldShares).toLocaleString('en-US') + ' shares' : ''; // shares, when the holdings gave no cost for them
       return { tell: !maker, sell: true, title: a.whale + (a.kind === 'switch' ? ' switched from ' + a.outcome + ' to ' + a.to : a.kind === 'exit' ? ' sold out of ' + a.outcome : ' sold ' + k(a.sold) + ' of ' + a.outcome),
         body: where + '. Sold ' + k(a.sold) + (a.price ? ' at ' + c(a.price) : '') + left + '.' };
     }
-    var tell = !maker && a.lean !== 'against' && !a.quiet;
+    var tell = !maker && directionalAdd(a);
     if (a.grouped) return { tell: tell, sell: false, title: a.whale + ' added ' + k(a.added) + ' on ' + a.outcome + (a.lean === 'hedged' ? ' (works both sides)' : ''),
       // "Whole position" only when the wallet's whole list of holdings was read. When that list failed or stopped
       // early (bookPartial), this is what is known of it: its other markets on this game may be missing.
@@ -257,7 +274,7 @@
       body: where + '. Bought at ' + c(a.paid) + ', stake now ' + k(a.stake) + '.' };
   }
 
-  return { WALLET_DUST: WALLET_DUST, POINT_MAX_MS: POINT_MAX_MS, pointsFor: pointsFor, nameParts: nameParts, lastKey: lastKey, sameFirst: sameFirst, tourKind: tourKind, takerYes: takerYes, marketOver: marketOver, marketOpen: marketOpen, MODEL_VERSION: MODEL_VERSION, clockOk: clockOk, stampMs: stampMs, outcome: outcome, setsAgree: setsAgree, whaleNote: whaleNote, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
+  return { WALLET_DUST: WALLET_DUST, POINT_MAX_MS: POINT_MAX_MS, pointsFor: pointsFor, nameParts: nameParts, lastKey: lastKey, sameFirst: sameFirst, tourKind: tourKind, takerYes: takerYes, marketOver: marketOver, marketOpen: marketOpen, MODEL_VERSION: MODEL_VERSION, clockOk: clockOk, stampMs: stampMs, outcome: outcome, setsAgree: setsAgree, pendingAdd: pendingAdd, directionalAdd: directionalAdd, whaleNote: whaleNote, SD: SD, PLEN: PLEN, phi: phi, phiInv: phiInv, fracLeft: fracLeft, winProb: winProb, pregame: pregame,
     sideOf: sideOf, sellable: sellable, buyable: buyable, entry: entry, onCent: onCent, FEES: FEES, feeMult: feeMult, takerFee: takerFee, makerFee: makerFee, contractsFor: contractsFor, sellNow: sellNow,
     QUOTE_MAX_MS: 90000 }; // how old a quote may be and still be acted on, in the page and everywhere else
 });

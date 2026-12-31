@@ -75,6 +75,7 @@ body:not(.on-detail) #actbar { display: none; }
 /* controls */
 .seg { display: flex; gap: 8px; flex-wrap: wrap; }
 .seg button { font: 500 14px var(--body); min-height: 36px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); color: var(--ink); cursor: pointer; }
+#pBox .seg button { min-height: 44px; }
 .seg button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); border-color: var(--accent); font-weight: 600; }
 .seg .gap { width: 1px; background: var(--line); margin: 4px 0; }
 .filters .seg { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin: 0 -16px; padding: 0 16px; scroll-padding: 0 16px; }

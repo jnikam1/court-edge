@@ -11,6 +11,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Court Edge">
 <link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/assets/desk.css">
 </head>
 <body>
 <div class="mast"><div class="mast-in"><div class="word"><i></i>Court Edge</div></div></div>
@@ -30,13 +31,17 @@
     <div class="seg" id="fSport" role="group" aria-label="Sport and status"></div>
   </div>
   <div class="status" id="status" aria-live="polite">Loading Kalshi prices…</div>
+  <div id="dSince" hidden></div>
   <div class="empty" id="dNone" hidden></div>
-  <section id="secGaps" hidden><h2>Price gaps</h2><div class="list" id="bets"></div></section>
   <section id="secLive"><h2>Live</h2><div class="list" id="live"></div></section>
+  <section id="secGaps" hidden><h2>Price gaps</h2><div class="list" id="bets"></div></section>
   <section id="secUp"><h2>Upcoming</h2><div class="list" id="upcoming"></div></section>
+  <section id="secDone" hidden><h2>Finished</h2><div class="list" id="done"></div></section>
   <details class="fold" id="secInj" data-k="inj"><summary>Injury watch</summary><div class="card" id="gInj"></div></details>
   <details class="fold notes" data-k="howto"><summary>How to read this</summary>
     <ul>
+      <li>Games in play come first: the ones you saved, then any with a confirmed change (a new leader, a turnover, a team inside the 20, a status change), then the rest. Open an NBA or NFL game for the game itself (field, plays, who is out, what a score would do to a line); its prices are one tap further.</li>
+      <li>Since you looked compares each game with how it stood when it was last on your screen, on this device. It is not shown on a first visit.</li>
       <li>Prices are Kalshi's. Each row shows the price to buy that side to win. Open a matchup for the sell price, the chart and the analysis.</li>
       <li>Tennis scores come from Polymarket's live score and a point feed. NBA and NFL scores, injuries and the sportsbook line come from ESPN. The sportsbook number is DraftKings with its margin removed.</li>
       <li>Price gaps: a tennis price that is off its usual level in the first minutes after a first set, or a game where Kalshi's buy price is 3¢ or more under the sportsbook after the fee. Tested on past games, both were fair on average, so treat a gap as a reason to look.</li>
@@ -103,6 +108,11 @@
   <details class="fold only-g" data-tab="activity" data-k="g-wal" open><summary>Polymarket wallets</summary><div class="card" id="gdWal"></div></details>
 </main>
 
+<main id="gameView" hidden>
+  <header><button class="back" id="gBack" type="button">‹ Games</button><div class="status" id="gStatus" aria-live="polite"></div></header>
+  <div id="gDesk"></div>
+</main>
+
 <main id="watchView" hidden>
   <header><h1>Watchlist</h1><div class="status" id="waStatus">Saved on this device only.</div></header>
   <section><div class="list" id="waList"></div></section>
@@ -132,10 +142,12 @@
 </main>
 
 <button class="toast" id="toast" type="button" hidden></button>
-<div class="sr" id="live" role="status" aria-live="polite"></div>
+<div class="sr" id="srLive" role="status" aria-live="polite"></div>
 <div class="scrim" id="scrim" hidden></div>
 <div class="sheet" id="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden><div class="sheet-in" id="sheetIn"></div></div>
 
+<script src="/assets/game.js" defer></script>
+<script src="/assets/desk.js" defer></script>
 <script src="/assets/core.js" defer></script>
 <script src="/assets/app.js" defer></script>
 </body>

@@ -29,7 +29,7 @@ const r2 = (x) => Math.round(x * 100) / 100;
 const r3 = (x) => Math.round(x * 1000) / 1000;
 const num = (x) => (typeof x === 'number' && Number.isFinite(x) ? x : null);
 const mid = (b, a) => (num(b) !== null && num(a) !== null && a > 0 ? (b + a) / 2 : null);
-export const cents = (x) => Math.round(x * 100) + '¢';
+export const cents = (x) => { const v = Math.round(x * 1000) / 10; return (v === Math.round(v) ? Math.round(v) : v.toFixed(1)) + '¢'; }; // to the tenth of a cent when the price is not a whole one
 
 // When a plan opened now must be out: now plus the setup's life, or null for a setup that is held to the result.
 export const exitBy = (setup, now) => { const S = SETUPS[setup]; return S && S.life ? now + S.life : null; };
@@ -61,8 +61,10 @@ export const fracLeft = core.fracLeft;
 export const gameModel = (lg, preA, leadA, period, clock) => core.winProb(lg, preA, leadA, period, clock);
 
 // g: this minute's row from the app. prev: the same game a minute ago (or null). preA: a's price just before the start.
-export function gameSignals(g, prev, preA, now) {
-  const out = []; if (!g || g.state !== 'live' || num(preA) === null || num(g.sa) === null || num(g.sb) === null) return out;
+export function gameSignals(g, prev, preA, now, skipped) {
+  // g.h: the game is postponed, cancelled, suspended, delayed or a forfeit. Its clock is not running and it may not be
+  // finished today, so no setup that reads the score against the clock is opened on it.
+  const out = []; if (!g || g.h || g.state !== 'live' || num(preA) === null || num(g.sa) === null || num(g.sb) === null) return out;
   const mA = gameModel(g.lg, preA, g.sa - g.sb, g.period, g.clock); if (mA === null) return out;
   const f = fracLeft(g.lg, g.period, g.clock);
   const S = (k) => ({ bid: k === 'a' ? num(g.ab) : num(g.bb), ask: k === 'a' ? num(g.aa) : num(g.ba), name: (k === 'a' ? g.an : g.bn) || (k === 'a' ? g.a : g.b), ticker: k === 'a' ? g.at : g.bt, askSize: k === 'a' ? g.aq : g.bq, model: k === 'a' ? mA : r3(1 - mA), lead: k === 'a' ? g.sa - g.sb : g.sb - g.sa });
@@ -107,27 +109,30 @@ export function gameSignals(g, prev, preA, now) {
       }
     }
   }
+  if (g.fm === null) { if (skipped) skipped(out.length); return []; }
   // A series with its own fee multiplier carries it with the trade, so its result is worked out at that market's fees.
   const fm = core.feeMult(num(g.fm)); if (fm !== 1) for (const o of out) o.ctx = Object.assign({}, o.ctx, { fm });
   return out;
 }
 
 // UFC: no score to model, so the engine keeps the record instead. Every favourite is bought on paper when it is next up.
-export function fightSignals(g, now) {
-  if (!g || g.lg !== 'ufc' || g.state === 'closing') return []; // the logger calls this once, when the bout before it on the card has just ended
+export function fightSignals(g, now, skipped) {
+  if (!g || g.h || g.lg !== 'ufc' || g.state === 'closing') return []; // the logger calls this once, when the bout before it on the card has just ended
   const mA = mid(g.ab, g.aa); if (mA === null) return [];
   const k = mA >= 0.5 ? 'a' : 'b'; const ask = k === 'a' ? num(g.aa) : num(g.ba); const name = k === 'a' ? g.an : g.bn;
   if (ask === null || ask < 0.5 || ask >= 0.97) return [];
+  if (g.fm === null) { if (skipped) skipped(1); return []; }
   return [{ id: 'ufc_fav|' + g.event, setup: 'ufc_fav', lg: 'ufc', event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event,
     entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask, askSize: k === 'a' ? g.aq : g.bq }, model: null, target: null, deadline: exitBy('ufc_fav', now), t: now, ctx: Object.assign({ card: g.card || null }, core.feeMult(num(g.fm)) !== 1 ? { fm: core.feeMult(num(g.fm)) } : {}), why: name + ' is the favourite at ' + cents(ask) + ' as the bout before it ends. Held to the result.' }];
 }
 // UFC money test: at least $10k traded on a bout in the last 10 minutes with 70% or more of it on one fighter.
 // Opened once per fighter before the fight and once per round, two ways: sold after 15 minutes, and held to the result.
-export function flowSignals(g, now) {
-  if (!g || (g.lg !== 'ufc' && g.lg !== 'nfl') || g.state === 'closing' || !Array.isArray(g.f10)) return [];
+export function flowSignals(g, now, skipped) {
+  if (!g || g.h || (g.lg !== 'ufc' && g.lg !== 'nfl') || g.state === 'closing' || !Array.isArray(g.f10)) return []; // (g.h: not on a game that is off its normal course)
   const nfl = g.lg === 'nfl'; const a = num(g.f10[0]) || 0; const b = num(g.f10[1]) || 0; const tot = a + b; if (tot < (nfl ? 25000 : 10000)) return []; // NFL games trade far more, so the bar is higher
   const k = a >= b ? 'a' : 'b'; const share = Math.max(a, b) / tot; if (share < 0.7) return [];
   const ask = k === 'a' ? num(g.aa) : num(g.ba); if (ask === null || ask < 0.1 || ask > 0.9) return [];
+  if (g.fm === null) { if (skipped) skipped(2); return []; }
   const name = k === 'a' ? g.an : g.bn; const phase = g.state === 'live' ? (nfl ? 'q' : 'r') + (g.period || 0) : 'pre';
   const base = { lg: g.lg, event: g.event, side: k, name, ticker: k === 'a' ? g.at : g.bt, title: g.an + ' v ' + g.bn, url: '/#m=' + g.event, entry: ask, quote: { bid: k === 'a' ? num(g.ab) : num(g.bb), ask, askSize: k === 'a' ? g.aq : g.bq }, model: null, target: null, t: now, ctx: Object.assign({ card: g.card || null, share: r2(share), usd: Math.round(tot), phase }, core.feeMult(num(g.fm)) !== 1 ? { fm: core.feeMult(num(g.fm)) } : {}), // the series' own fee multiplier travels with the trade
     why: '$' + Math.round(Math.max(a, b) / 1000) + 'k of the $' + Math.round(tot / 1000) + 'k traded on Kalshi in the last 10 minutes was on ' + name + ' (' + Math.round(share * 100) + '%), ' + (phase === 'pre' ? 'before the start' : (nfl ? 'in quarter ' : 'in round ') + (g.period || '?')) + '. Bought at ' + cents(ask) + '.' };
@@ -139,7 +144,8 @@ export function flowSignals(g, now) {
 // Our own UFC record from those paper trades: how often favourites won at each price, and what rolling the two
 // biggest favourites of each card into each other ("a 2x parlay") actually returned.
 export function favStats(rows, now) {
-  const done = rows.filter((r) => r.setup === 'ufc_fav' && !r.flag && r.status === 'settled' && (r.exit === 0 || r.exit === 1));
+  const confirmed = (r) => !r.flag && r.status === 'settled' && core.outcome(r).kind !== 'unconfirmed' && (r.exit === 0 || r.exit === 1);
+  const done = rows.filter((r) => r.setup === 'ufc_fav' && confirmed(r));
   const edges = [0.5, 0.6, 0.7, 0.8, 1.01];
   const buckets = edges.slice(0, -1).map((lo, i) => { const x = done.filter((r) => r.entry >= lo && r.entry < edges[i + 1]); return { lo, hi: Math.min(1, edges[i + 1]), n: x.length, won: x.filter((r) => r.exit === 1).length, avg: x.length ? r3(x.reduce((s, r) => s + r.entry, 0) / x.length) : null }; });
   // The two-favourite roll, as a rule fixed before any result is known: on each card, the two favourites taken at the
@@ -151,7 +157,7 @@ export function favStats(rows, now) {
   const cardKey = (r) => { let c = null; try { c = r.ctx ? (typeof r.ctx === 'string' ? JSON.parse(r.ctx) : r.ctx).card : null; } catch (e) { c = null; } return c; };
   const cards = {}; for (const r of rows) { if (r.setup !== 'ufc_fav' || num(r.entry) === null) continue; const c = cardKey(r); if (c) (cards[c] = cards[c] || []).push(r); }
   let n = 0; let hit = 0; let ret = 0; let pay = 0; let skipped = 0;
-  const binary = (r) => !r.flag && r.status === 'settled' && (r.exit === 0 || r.exit === 1);
+  const binary = confirmed;
   // The pair is only final once the card is: a later bout can still open at a higher price. So a card with a favourite
   // still open, or whose date (from its code, 26DEC28) is not yet a day and a half behind us, waits.
   const MONTHS = { JAN: 0, FEB: 1, MAR: 2, APR: 3, MAY: 4, JUN: 5, JUL: 6, AUG: 7, SEP: 8, OCT: 9, NOV: 10, DEC: 11 };
@@ -182,7 +188,7 @@ export function setNow(m) {
   return n || null;
 }
 // Tennis, after the first set: the live model against the price to buy. One look per set.
-export function tennisSignals(m, now) {
+export function tennisSignals(m, now, skipped) {
   const out = []; if (!m || !m.live || num(m.live.a) === null || !m.pm || !m.pm.sets || (m.state !== 'set2' && m.state !== 'decider')) return out;
   // The estimate moves by ten points or more with the server and the point score. Without both, and without a score
   // read in the last two and a half minutes, an apparent gap can be the wrong way round, so nothing is opened.
@@ -190,6 +196,8 @@ export function tennisSignals(m, now) {
   const nSets = setNow(m);
   for (const k of ['a', 'b']) {
     const fair = k === 'a' ? m.live.a : 1 - m.live.a; const ask = num(m[k].ask); if (ask === null || ask <= 0.05 || ask >= 0.93) continue;
+    // This is a candidate count, not a claim it would have passed after fees.
+    if (m.fm === null) { if (skipped && fair - ask >= 0.06) skipped(1); continue; }
     const fm = core.feeMult(num(m.fm)); const fee = core.FEES.taker * fm * ask * (1 - ask);
     if (fair - ask - fee < 0.06) continue;
     const target = r2(fair - 0.01); if (target < ask + 0.03) continue;
@@ -317,6 +325,7 @@ export function summarize(rows) {
     if (o.kind === 'open') { s.open++; continue; }
     if (o.kind === 'void') { s.out.void++; continue; }
     if (o.kind === 'missed') { s.out.missed++; continue; }
+    if (o.kind === 'unconfirmed') { s.out.unconfirmed = (s.out.unconfirmed || 0) + 1; continue; } // settled, and Kalshi has not been heard to confirm it: shown as a count, in no score (core.outcome)
     if (o.result === 'none') continue;
     s.n++; s.net += r.net; if (num(r.t) !== null) { s.from = s.from === null ? r.t : Math.min(s.from, r.t); const e = num(r.exit_t) !== null ? r.exit_t : r.t; s.to = s.to === null ? e : Math.max(s.to, e); }
     if (o.result === 'won') s.won++; else if (o.result === 'lost') s.lost++; else s.flat++;

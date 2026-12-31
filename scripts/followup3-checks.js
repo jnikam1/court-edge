@@ -352,7 +352,7 @@ async function linked(tag, more) {
         S.clock += 60000; feed([out(S)]); await S.run();                              // he is ruled out
         for (let i = 0; i < 4; i++) { S.clock += 60000; feed([]); const n = await S.run(); assert.ok(!n.sharedError, n.sharedError); }      // ...and then is no longer in the key list
         const off = S.all("SELECT name FROM injlog WHERE now = 'Off the report'").length; const told = (await S.post('/latest', { endpoint: PHONE, v: 2 })).body.notes.filter((n) => /off the injury report/.test(n.title)).length;
-        assert.deepStrictEqual([off, told], cleared ? [1, 1] : [0, 0], what + ': ' + JSON.stringify({ off, told, kept: S.all('SELECT id, gone FROM inj') }));
+        assert.deepStrictEqual([off, told], cleared ? [1, 0] : [0, 0], what + ': ' + JSON.stringify({ off, told, kept: S.all('SELECT id, gone FROM inj') }));
       } finally { S.done(); }
     }
   });

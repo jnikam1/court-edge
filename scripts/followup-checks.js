@@ -265,7 +265,8 @@ const scanOf = (S, alerts, o) => Object.assign({ asOf: new Date(S.clock).toISOSt
       assert.strictEqual(S.one('SELECT COUNT(*) n FROM inj').n, 1);
       feed([], ['nfl|DEN']); await S.run(); assert.ok(S.one('SELECT gone FROM inj').gone > 0); feed([], []); await S.run(); assert.strictEqual(S.one('SELECT gone FROM inj').gone, null, 'an uncovered report in between starts the count again');
       feed([], ['nfl|DEN']); await S.run(); feed([], ['nfl|DEN']); await S.run(); assert.strictEqual(S.one('SELECT COUNT(*) n FROM inj').n, 0, 'covered twice running and not listed: off the report');
-      assert.ok((await S.post('/latest', { endpoint: PHONE, v: 2 })).body.notes.some((x) => /is off the injury report/.test(x.title)));
+      assert.ok(!(await S.post('/latest', { endpoint: PHONE, v: 2 })).body.notes.some((x) => /is off the injury report/.test(x.title)));
+      assert.strictEqual(S.one("SELECT COUNT(*) n FROM injlog WHERE now='Off the report'").n, 1);
     } finally { S.done(); }
     await withLibs({ getJson: async (url) => (/injuries/.test(url) ? { injuries: [{ displayName: 'Denver Broncos', injuries: [] }, { injuries: [{ athlete: { displayName: 'A B', team: { abbreviation: 'LAR' } }, status: 'Out' }] }] } : {}) }, async (lib) => {
       assert.ok(/keys\.some\(\(k\) => inj\.named\.has\(k\)\)/.test(read('lib/sports.js')), 'a team with a section and nobody in it is covered'); void lib; }); // marker updated (1f3f333 follow-up): the same test of the team's names, now written over a list of them; the behaviour is exercised in followup2-checks.js
@@ -373,6 +374,9 @@ const scanOf = (S, alerts, o) => Object.assign({ asOf: new Date(S.clock).toISOSt
     const js = read('assets/app.js'); assert.ok(/r\.exit === 1 \? 'Won' : r\.exit === 0 \? 'Lost' : 'Settled at ' \+ cents\(r\.exit\)/.test(js)); assert.ok(/s\.gross \? ' The price moved the wallet\\'s way on '/.test(js) && /Gross: no fee, spread or slippage is taken off\./.test(js));
     if (!sqlite) return; const S = await logger('h9res'); try { await S.run();
       S.db.prepare("INSERT INTO signals (id, t, setup, lg, event, side, name, ticker, title, entry, status, exit, exit_t, net, ctx) VALUES ('d', ?, 'nba_recovery', 'nba', 'x', 'a', 'Demo', 'T', 'A v B', 0.3, 'settled', 0.5, ?, 18.5, '{}')").run(S.now() - 300, S.now() - 100);
+      const pending = await S.get('/signals');
+      assert.deepStrictEqual([pending.signals[0].res, pending.signals[0].how], ['none', 'unconfirmed']);
+      S.db.prepare("UPDATE signals SET verified = 1 WHERE id = 'd'").run();
       const d = await S.get('/signals'); assert.deepStrictEqual([d.signals[0].res, d.signals[0].how], ['won', 'settledOther'], 'each trade carries the classification the totals used'); assert.ok(/policies/.test(Object.keys(d.report).join(' ')));
     } finally { S.done(); }
   });
@@ -385,6 +389,9 @@ const scanOf = (S, alerts, o) => Object.assign({ asOf: new Date(S.clock).toISOSt
     const fav = (entry, status, exit, x) => Object.assign({ id: 'f' + entry, setup: 'ufc_fav', status, entry, exit, t: 1, ctx: { card: '26DEC26' } }, x); const late = Date.UTC(2026, 11, 30) / 1000;
     assert.deepStrictEqual([B.favStats([fav(0.65, 'settled', 1), fav(0.75, 'settled', 1), fav(0.92, 'void', null)], late).roll.cards, B.favStats([fav(0.65, 'settled', 1), fav(0.75, 'settled', 1), fav(0.92, 'void', null)], late).roll.skipped], [0, 1]);
     assert.strictEqual(B.favStats([fav(0.65, 'settled', 1), fav(0.75, 'settled', 1), fav(0.92, 'settled', 0.5)], late).roll.cards, 0, 'a draw in the pair'); assert.strictEqual(B.favStats([fav(0.65, 'settled', 1), fav(0.75, 'settled', 1), fav(0.92, 'settled', 1, { flag: 'pregame' })], late).roll.cards, 0, 'an excluded leg');
+    const pending = B.favStats([fav(0.65, 'settled', 1), fav(0.75, 'settled', 1), fav(0.92, 'settled', 1, { ticker: 'T' })], late);
+    assert.strictEqual(pending.roll.cards, 0, 'the unverified favourite cannot score or be replaced by another one');
+    assert.strictEqual(pending.buckets.reduce((n, x) => n + x.n, 0), 2);
     const ok = B.favStats([fav(0.65, 'settled', 1), fav(0.75, 'settled', 1), fav(0.92, 'settled', 1)], late).roll; assert.deepStrictEqual([ok.cards, ok.hit], [1, 1]); assert.ok(ok.avgPayout < 1.5, 'the pair is 92¢ and 75¢, not the two cheapest: ' + ok.avgPayout);
     assert.strictEqual(B.favStats([fav(0.65, 'settled', 1), fav(0.75, 'settled', 1)], Date.UTC(2026, 11, 26, 20) / 1000).roll.cards, 0, 'the card is not over: a later bout can still open at a higher price');
   });
